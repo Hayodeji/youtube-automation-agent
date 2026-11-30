@@ -1,0 +1,4 @@
+file '/home/w3irdsoul/Desktop/project/youtube-automation-agent/data/shorts/short_roman_concrete/beat_0_clean_v.mp4'
+file '/home/w3irdsoul/Desktop/project/youtube-automation-agent/data/shorts/short_roman_concrete/beat_1_clean_v.mp4'
+file '/home/w3irdsoul/Desktop/project/youtube-automation-agent/data/shorts/short_roman_concrete/beat_2_clean_v.mp4'
+file '/home/w3irdsoul/Desktop/project/youtube-automation-agent/data/shorts/short_roman_concrete/beat_3_clean_v.mp4'
