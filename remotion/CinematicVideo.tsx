@@ -121,9 +121,9 @@ const KineticCaptions: React.FC<{
     <div
       style={{
         position: 'absolute',
-        left: isVertical ? 70 : 120,
-        right: isVertical ? 70 : 120,
-        bottom: isVertical ? 360 : 52,
+        left: isVertical ? 54 : 120,
+        right: isVertical ? 168 : 120,
+        bottom: isVertical ? 700 : 52,
         display: 'flex',
         justifyContent: 'center',
         pointerEvents: 'none',
@@ -463,7 +463,7 @@ const SceneSlide: React.FC<{
   const ratio = scene.assetWidth && scene.assetHeight ? scene.assetHeight / scene.assetWidth : 9 / 16;
   const fgWidth = 1080;
   const fgHeight = Math.round(fgWidth * ratio);
-  const fgTop = Math.round((1920 - fgHeight) * 0.42);
+  const fgTop = Math.round((1920 - fgHeight) * 0.3);
   const calloutBox = useBlurStack ? { left: 0, top: fgTop, width: fgWidth, height: fgHeight } : null;
 
   const renderMedia = (fit: 'cover' | 'contain', extraStyle?: React.CSSProperties) => {
@@ -702,8 +702,8 @@ const RelatedVideoPointer: React.FC<{ text: string }> = ({ text }) => {
     <div
       style={{
         position: 'absolute',
-        left: 64,
-        bottom: 245,
+        left: 60,
+        bottom: 515,
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'flex-start',

@@ -89,7 +89,7 @@ class ShortsRepurposingService {
         sourceSceneIds: window.scenes.map(scene => scene.id),
         startSeconds: window.startSeconds,
         duration: window.duration,
-        layout: count === 1 ? 'crop' : (position === 1 ? 'crop' : position === 2 ? 'stacked' : 'blur'),
+        layout: count === 1 ? 'blur' : (position === 1 ? 'crop' : position === 2 ? 'stacked' : 'blur'),
         rationale: count === 1 && window.scenes.length > 1
           ? `Full-episode story summary across ${window.scenes.map(scene => scene.label).join(' → ')}.`
           : `Selected from ${window.scenes.map(scene => scene.label).join(', ')} as a self-contained vertical excerpt.`,
@@ -429,7 +429,7 @@ class ShortsRepurposingService {
           bi,
           isCta: /cta/i.test(name) || /call to action/i.test(sc.label || ''),
           isOpenHero: /conclusion/.test(name),
-          fitMode: (layout === 'blur' || isWideHero) ? 'blur-stack' : 'cover',
+          fitMode: (layout !== 'crop' || isWideHero) ? 'blur-stack' : 'cover',
           objectPosition: /conclusion/.test(name) ? '62% 50%' : '50% 50%'
         });
       }
