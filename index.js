@@ -27,6 +27,7 @@ const { AudienceEngagementService } = require('./utils/audience-engagement-servi
 const { GrowthExperimentService } = require('./utils/growth-experiment-service');
 const { AITextService } = require('./utils/ai-text-service');
 const { DiscoverabilityService } = require('./utils/discoverability-service');
+const { TopicResearchService } = require('./utils/topic-research-service');
 const { version } = require('./package.json');
 const chalk = require('chalk');
 
@@ -75,6 +76,7 @@ class YouTubeAutomationAgent {
       this.operator = new OperatorService(this.db);
       this.provenance = new ProvenanceService(this.db);
       this.discoverability = new DiscoverabilityService(this.db, { logger: this.logger });
+      this.topicResearch = new TopicResearchService({ logger: this.logger });
       this.autonomous = new AutonomousChannelOperator(this.db, {
         researchAndPlan: strategy => {
           if (!this.agents.strategy) throw new Error('The strategy agent is not configured');
@@ -681,8 +683,18 @@ class YouTubeAutomationAgent {
     this.app.post('/api/content/:productionId/shorts/:clipId/render', protect, async (req, res) => {
       try {
         if (!this.shorts) return res.status(503).json({ error: 'Shorts repurposing requires completed setup' });
-        const result = await this.shorts.render(req.params.productionId, req.params.clipId);
-        return res.status(202).json({ success: true, result });
+        const clip = await this.shorts.requireClip(req.params.productionId, req.params.clipId);
+        if (['approved', 'scheduled', 'uploading', 'published', 'reconciliation_required'].includes(clip.status)) {
+          return res.status(409).json({ success: false, error: 'This Short is locked after approval' });
+        }
+        if (clip.status === 'rendering') {
+          return res.status(202).json({ success: true, rendering: true, result: clip });
+        }
+        const marked = await this.db.updateShortClip(clip.id, { status: 'rendering', error: null });
+        this.shorts.render(req.params.productionId, req.params.clipId).catch(err => {
+          this.logger.error(`Background Short render failed (${clip.id}): ${err.message}`);
+        });
+        return res.status(202).json({ success: true, rendering: true, result: marked || clip });
       } catch (error) {
         return res.status(error.status || 400).json({ success: false, error: error.message, code: error.code });
       }
@@ -692,6 +704,35 @@ class YouTubeAutomationAgent {
       try {
         if (!this.shorts) return res.status(503).json({ error: 'Shorts repurposing requires completed setup' });
         const result = await this.shorts.approve(req.params.productionId, req.params.clipId, req.body || {});
+        return res.json({ success: true, result });
+      } catch (error) {
+        return res.status(error.status || 400).json({ success: false, error: error.message, code: error.code });
+      }
+    });
+
+    this.app.post('/api/content/:productionId/shorts/:clipId/publish-now', protect, async (req, res) => {
+      try {
+        if (!this.shorts || !this.agents.publishing) return res.status(503).json({ error: 'Shorts publishing requires completed setup' });
+        let clip = await this.db.getShortClip(req.params.clipId);
+        if (!clip || clip.productionId !== req.params.productionId) {
+          return res.status(404).json({ success: false, error: 'Short clip not found' });
+        }
+        if (clip.status === 'rendered') {
+          clip = await this.shorts.approve(req.params.productionId, req.params.clipId, {
+            ...(req.body || {}),
+            confirmed: true
+          });
+        } else if (clip.status === 'scheduled' && req.body?.privacyStatus) {
+          const entry = await this.db.getLatestScheduleEntry(clip.id);
+          if (entry && entry.metadata) {
+            entry.metadata.privacyStatus = req.body.privacyStatus;
+            await this.db.updateScheduleEntry(entry);
+          }
+        }
+        if (!['scheduled', 'uploading', 'reconciliation_required'].includes(clip.status)) {
+          return res.status(409).json({ success: false, error: 'Render and approve this Short before publishing' });
+        }
+        const result = await this.agents.publishing.emergencyPublish(clip.id);
         return res.json({ success: true, result });
       } catch (error) {
         return res.status(error.status || 400).json({ success: false, error: error.message, code: error.code });
@@ -828,6 +869,23 @@ class YouTubeAutomationAgent {
       });
       await this.db.updateProductionStatus(bundle.id, 'rejected');
       return res.json({ success: true });
+    });
+
+    this.app.delete('/api/content/:productionId', protect, async (req, res) => {
+      try {
+        const result = await this.db.deleteUnpublishedProduction(req.params.productionId);
+        if (!result) return res.status(404).json({ error: 'Content not found' });
+        const dataRoot = path.resolve(__dirname, 'data');
+        for (const candidate of result.fileCandidates || []) {
+          const resolved = path.resolve(candidate);
+          if (resolved.startsWith(`${dataRoot}${path.sep}`)) {
+            await fs.unlink(resolved).catch(() => {});
+          }
+        }
+        return res.json({ success: true, result: { id: result.id, deleted: true } });
+      } catch (error) {
+        return res.status(error.status || 400).json({ success: false, error: error.message });
+      }
     });
 
     this.app.post('/api/content/:productionId/retry', protect, async (req, res) => {
@@ -1481,6 +1539,9 @@ class YouTubeAutomationAgent {
       generated.requestedStyle = requestedStyle;
       generated.requestedLengthKey = length;
       generated.requestedLength = lengthLabels[length] || lengthLabels.medium;
+      if (strategyContext.preferredTitle) {
+        generated.preferredTitle = String(strategyContext.preferredTitle).trim().slice(0, 100);
+      }
       generated.angle = strategyContext.angle || generated.angle;
       generated.planRationale = strategyContext.rationale || null;
       generated.targetAudience = strategyContext.audience || profile.target_audience || generated.targetAudience;
@@ -1493,6 +1554,16 @@ class YouTubeAutomationAgent {
       generated.researchSources = Array.isArray(strategyContext.researchSources)
         ? strategyContext.researchSources
         : [];
+      generated.researchBrief = strategyContext.researchBrief || '';
+      if ((!generated.researchSources.length || !generated.researchBrief) && this.topicResearch && length !== 'short') {
+        const researched = await this.topicResearch.researchTopic(generated.topic, { limit: 3 });
+        if (!generated.researchSources.length && researched.sources.length) {
+          generated.researchSources = researched.sources;
+        }
+        if (!generated.researchBrief && researched.brief) {
+          generated.researchBrief = researched.brief;
+        }
+      }
       return generated;
     });
     this.logger.info(`Strategy generated: ${strategy.topic}`);
@@ -1541,6 +1612,14 @@ class YouTubeAutomationAgent {
     productionData.discoverability = this.discoverability
       ? await this.discoverability.auditProduction(productionData, profile, 'youtube')
       : null;
+
+    // Automatically propose paired 9:16 Short candidates whenever a full-length 16:9 episode finishes ready
+    const isLongForm = (productionData.assets?.finalVideo?.aspectRatio || script?.aspectRatio || '16:9') !== '9:16';
+    if (isLongForm && !productionData.assets?.finalVideo?.simulated && this.shorts) {
+      await this.shorts.propose(contentId, { count: 1 }).catch(err => {
+        this.logger.warn(`Auto-propose paired Short skipped for ${contentId}: ${err.message}`);
+      });
+    }
     this.logger.info(`Content saved with ID: ${contentId}`);
 
     // Step 6: Quality and approval gate

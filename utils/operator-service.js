@@ -62,7 +62,11 @@ class OperatorService {
       String(audio.silenceReason || '').trim().length >= 10 &&
       Boolean(audio.silenceConfirmedAt);
     const productionAudioReady = !audio.simulated && await this.fileExists(audio.path);
-    const scenes = production.scenes || [];
+    const scenes = (Array.isArray(production.scenes) && production.scenes.length)
+      ? production.scenes
+      : (production.id && typeof this.db?.listProductionScenes === 'function'
+          ? await this.db.listProductionScenes(production.id)
+          : []);
     let sceneAudioReady = false;
     if (scenes.length) {
       const readiness = [];
@@ -133,6 +137,35 @@ class OperatorService {
         unlicensedUploads.length === 0
           ? 'Replacement scene assets have rights confirmation'
           : `${unlicensedUploads.length} uploaded scene asset${unlicensedUploads.length === 1 ? '' : 's'} lack rights confirmation`));
+
+      const unpacedScenes = scenes.filter(scene => Number(scene.duration || 0) < 0.8);
+      checks.push(this.check('audio_sync', sceneAudioReady && unpacedScenes.length === 0,
+        unpacedScenes.length
+          ? `${unpacedScenes.length} scene(s) are under 0.8s; rebuild narration sync before publishing`
+          : `All ${scenes.length} scenes have aligned audio durations`));
+    }
+
+    const hookText = String(production.script?.hook?.text || scenes[0]?.scriptText || '').trim();
+    const weakHook = !hookText || /^(welcome back|hey guys|hey everyone|in this video today|hello everyone)/i.test(hookText);
+    checks.push(this.check('hook_quality', !weakHook,
+      weakHook
+        ? 'Opening hook uses generic greeting filler or is empty; tighten for curiosity retention'
+        : 'Opening hook jumps directly into a curiosity-driven premise', false));
+
+    const aspectRatio = finalVideo?.aspectRatio || production.script?.aspectRatio || '16:9';
+    const isShort = aspectRatio === '9:16' || production.strategy?.requestedLengthKey === 'short';
+    if (!isShort) {
+      const sceneDurationSec = scenes.reduce((sum, sc) => sum + Number(sc.duration || 0), 0);
+      const wordCount = script.split(/\s+/).filter(Boolean).length;
+      const targetMinSec = Number(production.strategy?.targetMinDurationSeconds || 420);
+      const meetsDepth = sceneDurationSec >= targetMinSec || wordCount >= 950;
+      const mins = Math.floor(sceneDurationSec / 60);
+      const secs = Math.round(sceneDurationSec % 60);
+      checks.push(this.check('pacing_depth', meetsDepth,
+        meetsDepth
+          ? `Long-form depth met (${mins}:${String(secs).padStart(2, '0')}, ${wordCount} words)`
+          : `Long-form video is ${mins}:${String(secs).padStart(2, '0')} (${wordCount} words); target is 7+ minutes (~1,000+ words)`,
+        production.strategy?.enforceMinDuration === true));
     }
 
     const blockingFailures = checks.filter(check => check.blocking && !check.passed);

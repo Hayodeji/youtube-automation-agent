@@ -2,7 +2,11 @@ const path = require('path');
 const fs = require('fs').promises;
 const { Logger } = require('../utils/logger');
 const { AIVideoGenerator } = require('../utils/ai-video-generator');
-const { SceneRepairService } = require('../utils/scene-repair-service');
+const { SceneRepairService, scriptScenes } = require('../utils/scene-repair-service');
+const { VisualGroundingService } = require('../utils/visual-grounding-service');
+const { MotionSceneRenderer, VALID_SCENE_TEMPLATES } = require('../utils/motion-scene-renderer');
+const { ParallaxService } = require('../utils/parallax-service');
+const { runFFmpeg } = require('../utils/ffmpeg');
 
 class ProductionManagementAgent {
   constructor(db, credentials) {
@@ -13,6 +17,9 @@ class ProductionManagementAgent {
     this.assets = new Map();
     this.aiVideoGenerator = new AIVideoGenerator(credentials, { db });
     this.sceneRepair = new SceneRepairService(db, this.aiVideoGenerator, { logger: this.logger });
+    this.visualGrounding = new VisualGroundingService(credentials, { logger: this.logger });
+    this.motionRenderer = new MotionSceneRenderer({ logger: this.logger });
+    this.parallaxService = new ParallaxService({ logger: this.logger });
   }
 
   async initialize() {
@@ -104,7 +111,53 @@ class ProductionManagementAgent {
       await this.assembleVideo(productionData);
 
       // Persist a scene-addressable production manifest for selective review and repair.
-      await this.sceneRepair.initializeProduction(productionData, this.aiVideoGenerator.lastVideoResult || {});
+      const savedScenes = await this.sceneRepair.initializeProduction(productionData, this.aiVideoGenerator.lastVideoResult || {});
+
+      // For native 9:16 Shorts (or when Remotion is selected), render the final MP4 with
+      // Remotion HUD callouts and word-synced kinetic captions whenever real assets + audio exist
+      // (even if the legacy Playwright slideshow assembler failed).
+      const aspectRatio = productionData.assets?.video?.aspectRatio || productionData.script?.aspectRatio || '16:9';
+      const narrationReady = await this.aiVideoGenerator.isUsableAudioFile(productionData.assets?.audio?.path);
+      const shouldBurnSubtitles = aspectRatio === '9:16'
+        || process.env.BURN_SUBTITLES_LONGFORM !== 'false'
+        || productionData.strategy?.burnSubtitles === true;
+      const canRemotionRender = narrationReady
+        && savedScenes?.length > 0
+        && savedScenes.every(s => s.assetPath && !String(s.assetPath).endsWith('.info'))
+        && (aspectRatio === '9:16' || process.env.VIDEO_COMPOSITOR !== 'ffmpeg')
+        && process.env.VIDEO_COMPOSITOR !== 'ffmpeg';
+      if (canRemotionRender) {
+        try {
+          const remotionOut = path.join(__dirname, '..', 'data', 'videos', `${productionId}_final.mp4`);
+          await this.sceneRepair.renderScenesWithRemotion({
+            productionId,
+            scenes: savedScenes,
+            audioPath: productionData.assets.audio?.path || null,
+            outputPath: remotionOut,
+            aspectRatio,
+            burnSubtitles: shouldBurnSubtitles,
+            secondaryAssets: productionData.assets.video?.secondaryAssets || [],
+            sceneBeats: productionData.assets.video?.sceneBeats || []
+          });
+          const stat = await fs.stat(remotionOut);
+          productionData.assets.finalVideo = {
+            ...(productionData.assets.finalVideo || {}),
+            path: remotionOut,
+            fileSize: stat.size,
+            duration: productionData.estimatedDuration,
+            generatedWith: 'AI',
+            format: 'mp4',
+            simulated: false,
+            blockedReason: null,
+            aspectRatio,
+            resolution: aspectRatio === '9:16' ? '1080x1920' : '1920x1080',
+            subtitlesBurned: shouldBurnSubtitles,
+            provider: { actualProvider: 'remotion', model: 'remotion-hud', scenes: savedScenes.length }
+          };
+        } catch (remotionErr) {
+          this.logger.warn(`Initial Remotion render fell back to previous finalVideo: ${remotionErr.message}`);
+        }
+      }
 
       // Mark as ready — or simulated, when no real video could be produced
       const simulated = Boolean(productionData.assets.finalVideo?.simulated);
@@ -170,11 +223,9 @@ class ProductionManagementAgent {
       ttsText += `${script.introduction.credibility}\n\n`;
     }
     
-    // Add main content
+    // Add main content (omit spoken "Section N:" prefixes so TTS matches scriptScenes 1:1)
     if (script.mainContent && script.mainContent.sections) {
-      script.mainContent.sections.forEach((section, index) => {
-        ttsText += `Section ${index + 1}: ${section.title}\n`;
-        
+      script.mainContent.sections.forEach((section) => {
         if (Array.isArray(section.content)) {
           section.content.forEach(line => {
             if (typeof line === 'string' && !line.startsWith('[')) {
@@ -211,8 +262,10 @@ class ProductionManagementAgent {
     // Add CTA
     if (script.callToAction) {
       ttsText += `${script.callToAction.subscribe}\n`;
-      ttsText += `${script.callToAction.like}\n`;
-      ttsText += `${script.callToAction.comment}\n`;
+      if (script.aspectRatio !== '9:16') {
+        ttsText += `${script.callToAction.like}\n`;
+        ttsText += `${script.callToAction.comment}\n`;
+      }
     }
     
     return ttsText;
@@ -309,24 +362,201 @@ class ProductionManagementAgent {
     this.logger.info('Generating AI video content...');
     
     try {
-      const { script } = productionData;
-      
-      // Generate visual assets using DALL-E
-      const visualPrompts = this.createVisualPromptsFromScript(script);
+      const { script, strategy } = productionData;
+      const aspectRatio = script?.aspectRatio || (strategy?.requestedLengthKey === 'short' ? '9:16' : '16:9');
+      const scenePrompts = this.createVisualPromptsFromScript(script);
       const visualAssets = [];
+      const secondaryAssets = [];
+      const sceneBeats = [];
+      const groundedCallouts = [];
       const profile = await this.db.getChannelProfile?.() || {};
       const visualStyle = profile.visual_style || 'ethereal';
       
-      for (const prompt of visualPrompts) {
-        const assets = await this.aiVideoGenerator.generateVisualAssets(prompt, visualStyle, 1);
-        visualAssets.push(...assets);
+      for (const spec of scenePrompts) {
+        const promptText = typeof spec === 'string' ? spec : spec.prompt;
+        const rawPrompt = typeof spec === 'object' && spec.hasCustomPrompt === true;
+        const beatSpecs = Array.isArray(spec?.beatSpecs) ? spec.beatSpecs : [];
+        const beat0Spec = beatSpecs[0] || {};
+        const beat0Template = beat0Spec.motionSpec?.template || (VALID_SCENE_TEMPLATES.has(beat0Spec.visualMode) ? beat0Spec.visualMode : null);
+        let chosenAsset = null;
+
+        if (beat0Template) {
+          try {
+            const motionOut = path.join(__dirname, '..', 'data', 'assets', `motion_${productionData.id}_${visualAssets.length}_0.mp4`);
+            chosenAsset = await this.motionRenderer.renderSceneClip({
+              spec: beat0Spec.motionSpec || { template: beat0Template, title: spec.label, subtitle: '' },
+              outputPath: motionOut,
+              aspectRatio,
+              duration: 5.0
+            });
+          } catch (motionErr) {
+            this.logger.warn(`Motion scene render fell back to AI visual on "${spec.label}": ${motionErr.message}`);
+          }
+        }
+
+        if (!chosenAsset) {
+          const assets = await this.aiVideoGenerator.generateVisualAssets(promptText, visualStyle, 1, { aspectRatio, rawPrompt });
+          chosenAsset = assets[0];
+        }
+
+        if (chosenAsset && String(chosenAsset).endsWith('.info') && process.env.DISABLE_MOTION_FALLBACK !== 'true') {
+          try {
+            const fallbackOut = path.join(__dirname, '..', 'data', 'assets', `motion_${productionData.id}_${visualAssets.length}_fallback.mp4`);
+            chosenAsset = await this.motionRenderer.renderSceneClip({
+              spec: beat0Spec.motionSpec || { template: 'timeline_flow', title: spec.label || 'Key Turning Point', nodes: [spec.label || 'Origin', 'Turning Point', 'Result'] },
+              outputPath: fallbackOut,
+              aspectRatio,
+              duration: 5.0
+            });
+          } catch (_fallbackErr) { /* retain .info so assembly check catches if headless unavailable */ }
+        }
+
+        let sceneCallouts = Array.isArray(spec?.callouts) ? spec.callouts : [];
+
+        const isRasterAsset = chosenAsset && !String(chosenAsset).endsWith('.info') && !String(chosenAsset).endsWith('.mp4');
+        if (sceneCallouts.length && isRasterAsset) {
+          let grounded = await this.visualGrounding.groundCallouts({
+            assetPath: chosenAsset,
+            assetType: 'image',
+            callouts: sceneCallouts,
+            sceneLabel: spec.label || '',
+            scriptText: spec.scriptText || ''
+          });
+
+          if (grounded.missingLabels?.length) {
+            const targetList = grounded.missingLabels.map(m => m.label).join(', ');
+            this.logger.warn(`Scene "${spec.label}" missing callout object(s) (${targetList}); retrying with macro object-only prompt...`);
+            const retryPrompt = `Macro 3D educational scientific cutaway clearly showing ${targetList} in crisp detail, ${spec.scriptText || ''}, clean dark studio lighting, NO characters, NO bunny, NO text or labels`;
+            const retryAssets = await this.aiVideoGenerator.generateVisualAssets(retryPrompt, visualStyle, 1, { aspectRatio, rawPrompt: true });
+            const retryPath = retryAssets[0];
+            if (retryPath && !String(retryPath).endsWith('.info')) {
+              const regrounded = await this.visualGrounding.groundCallouts({
+                assetPath: retryPath,
+                assetType: 'image',
+                callouts: sceneCallouts,
+                sceneLabel: spec.label || '',
+                scriptText: spec.scriptText || ''
+              });
+              if (regrounded.callouts.length >= grounded.callouts.length) {
+                chosenAsset = retryPath;
+                grounded = regrounded;
+              }
+            }
+          }
+          sceneCallouts = grounded.callouts;
+        }
+
+        if (chosenAsset && !String(chosenAsset).endsWith('.info') && !String(chosenAsset).endsWith('.mp4') && typeof this.visualGrounding?.auditSceneVisual === 'function') {
+          let visualAudit = await this.visualGrounding.auditSceneVisual({
+            assetPath: chosenAsset,
+            assetType: 'image',
+            prompt: promptText,
+            sceneLabel: spec.label || '',
+            scriptText: spec.scriptText || '',
+            topic: spec.topic || strategy?.topic || script?.title || ''
+          });
+          for (let attempt = 0; attempt < 1 && visualAudit?.passed === false && visualAudit.improvedPrompt; attempt++) {
+            this.logger.warn(`Scene "${spec.label}" failed subject visual audit (${visualAudit.reason}); regenerating hero composition (attempt ${attempt + 1})...`);
+            const fixedAssets = await this.aiVideoGenerator.generateVisualAssets(
+              visualAudit.improvedPrompt,
+              visualStyle,
+              1,
+              { aspectRatio, rawPrompt: true }
+            );
+            const fixedPath = fixedAssets[0];
+            if (!fixedPath || String(fixedPath).endsWith('.info')) break;
+            const reAudit = await this.visualGrounding.auditSceneVisual({
+              assetPath: fixedPath,
+              assetType: 'image',
+              prompt: visualAudit.improvedPrompt,
+              sceneLabel: spec.label || '',
+              scriptText: spec.scriptText || '',
+              topic: spec.topic || strategy?.topic || script?.title || ''
+            });
+            if (reAudit?.passed !== false) {
+              chosenAsset = fixedPath;
+              if (sceneCallouts.length) {
+                const regrounded = await this.visualGrounding.groundCallouts({
+                  assetPath: chosenAsset,
+                  assetType: 'image',
+                  callouts: sceneCallouts,
+                  sceneLabel: spec.label || '',
+                  scriptText: spec.scriptText || ''
+                });
+                sceneCallouts = regrounded.callouts;
+              }
+              break;
+            }
+            visualAudit = reAudit;
+          }
+        }
+
+        if (chosenAsset && !String(chosenAsset).endsWith('.info') && !String(chosenAsset).endsWith('.mp4')) {
+          if (beat0Spec.visualMode === 'hero_parallax' && process.env.ENABLE_25D_PARALLAX !== 'false') {
+            try {
+              const pOut = path.join(__dirname, '..', 'data', 'assets', `parallax_${productionData.id}_${visualAssets.length}_0.mp4`);
+              chosenAsset = await this.parallaxService.renderHeroParallaxClip({
+                imagePath: chosenAsset,
+                outputPath: pOut,
+                cameraPreset: beat0Spec.camera || 'push_in',
+                aspectRatio,
+                duration: 5.0
+              });
+            } catch (pErr) {
+              this.logger.warn(`2.5D hero parallax skipped on "${spec.label}": ${pErr.message}`);
+            }
+          }
+        }
+
+        const extraPrompts = aspectRatio !== '9:16'
+          ? (Array.isArray(spec?.beatPrompts) && spec.beatPrompts.length > 1
+              ? spec.beatPrompts.slice(1, 6)
+              : (spec?.secondaryPrompt ? [spec.secondaryPrompt] : []))
+          : [];
+        const extraBeatPaths = [];
+        if (chosenAsset && !String(chosenAsset).endsWith('.info')) {
+          for (let bOffset = 0; bOffset < extraPrompts.length; bOffset++) {
+            const beatPrompt = extraPrompts[bOffset];
+            const bSpec = beatSpecs[bOffset + 1] || {};
+            const bTemplate = bSpec.motionSpec?.template || (VALID_SCENE_TEMPLATES.has(bSpec.visualMode) ? bSpec.visualMode : null);
+            if (!beatPrompt && !bTemplate) continue;
+            try {
+              if (bTemplate) {
+                const bMotionOut = path.join(__dirname, '..', 'data', 'assets', `motion_${productionData.id}_${visualAssets.length}_${bOffset + 1}.mp4`);
+                const clipPath = await this.motionRenderer.renderSceneClip({
+                  spec: bSpec.motionSpec || { template: bTemplate, title: bSpec.text || spec.label },
+                  outputPath: bMotionOut,
+                  aspectRatio,
+                  duration: 4.5
+                });
+                extraBeatPaths.push(clipPath);
+              } else {
+                const bRoll = await this.aiVideoGenerator.generateVisualAssets(beatPrompt, visualStyle, 1, { aspectRatio, rawPrompt: true });
+                if (bRoll?.[0] && !String(bRoll[0]).endsWith('.info')) {
+                  extraBeatPaths.push(bRoll[0]);
+                }
+              }
+            } catch (_bRollErr) { /* additional beat is optional enhancement */ }
+          }
+        }
+        const secondaryAsset = extraBeatPaths[0] || null;
+        const beatGroup = [chosenAsset, ...extraBeatPaths].filter(p => p && !String(p).endsWith('.info'));
+
+        visualAssets.push(chosenAsset);
+        secondaryAssets.push(secondaryAsset);
+        sceneBeats.push(beatGroup);
+        groundedCallouts.push(sceneCallouts);
       }
-      
+
+      productionData.assets.groundedCallouts = groundedCallouts;
       productionData.assets.video = {
         visualAssets: visualAssets,
+        secondaryAssets,
+        sceneBeats,
         duration: productionData.estimatedDuration,
         format: 'mp4',
-        resolution: '1920x1080',
+        aspectRatio,
+        resolution: aspectRatio === '9:16' ? '1080x1920' : '1920x1080',
         fps: 30,
         generatedWith: 'AI'
       };
@@ -434,11 +664,83 @@ class ProductionManagementAgent {
     
     try {
       const audioPath = path.join(__dirname, '..', 'data', 'audio', `${productionData.id}_narration.mp3`);
-      
-      // Read the TTS script
+      const blueprints = scriptScenes(productionData.script || {});
+
+      // Generate TTS per scene (when <= 15 scenes) so every scene matches exact spoken boundaries
+      // and Remotion plays each scene audio seamlessly with 0.00s drift.
+      if (blueprints.length > 0 && blueprints.length <= 15) {
+        const sceneDir = path.join(__dirname, '..', 'data', 'audio', 'scenes', productionData.id);
+        await fs.mkdir(sceneDir, { recursive: true });
+        const sceneAudio = [];
+        let perSceneOk = true;
+        let lastEvidence = {};
+
+        for (let idx = 0; idx < blueprints.length; idx++) {
+          const text = String(blueprints[idx].scriptText || '').trim();
+          const outPath = path.join(sceneDir, `${String(idx).padStart(3, '0')}_r1.mp3`);
+          try {
+            const generated = await this.aiVideoGenerator.generateTTSAudio(text || blueprints[idx].label, outPath);
+            const usable = await this.aiVideoGenerator.isUsableAudioFile(generated);
+            if (!usable) {
+              perSceneOk = false;
+              break;
+            }
+            const evidence = this.aiVideoGenerator.lastNarrationResult || {};
+            lastEvidence = evidence;
+            let rawDuration = 5;
+            try {
+              rawDuration = await this.aiVideoGenerator.getMediaDuration(generated);
+            } catch (_err) { /* keep default */ }
+            // Add 0.75s breathing tail so 0.55s visual crossfade overlaps cleanly in silence after speech ends
+            const duration = Number((Math.max(1.5, rawDuration) + 0.75).toFixed(2));
+            sceneAudio.push({
+              audioPath: generated,
+              rawDuration,
+              duration,
+              provider: evidence.provider || null,
+              model: evidence.model || null,
+              generatedAt: evidence.generatedAt || new Date().toISOString()
+            });
+          } catch (sceneErr) {
+            this.logger.warn(`Per-scene TTS failed on scene ${idx}: ${sceneErr.message}`);
+            perSceneOk = false;
+            break;
+          }
+        }
+
+        if (perSceneOk && sceneAudio.length === blueprints.length) {
+          const inputs = sceneAudio.flatMap(item => ['-i', item.audioPath]);
+          const filters = sceneAudio.map((item, idx) => `[${idx}:a]aresample=48000,afade=t=in:st=0:d=0.015,apad,atrim=duration=${item.duration.toFixed(2)},asetpts=PTS-STARTPTS[a${idx}]`).join(';')
+            + `;${sceneAudio.map((_, idx) => `[a${idx}]`).join('')}concat=n=${sceneAudio.length}:v=0:a=1[aout]`;
+          await runFFmpeg(['-y', ...inputs, '-filter_complex', filters, '-map', '[aout]', '-c:a', 'libmp3lame', '-b:a', '192k', audioPath]);
+
+          const totalSec = Math.round(sceneAudio.reduce((sum, item) => sum + item.duration, 0));
+          const formattedDur = `${Math.floor(totalSec / 60)}:${String(totalSec % 60).padStart(2, '0')}`;
+          productionData.estimatedDuration = formattedDur;
+          productionData.assets.sceneAudio = sceneAudio;
+          productionData.assets.audio = {
+            path: audioPath,
+            duration: formattedDur,
+            format: 'mp3',
+            generatedWith: 'AI',
+            quality: 'high',
+            status: 'ready',
+            simulated: false,
+            provider: lastEvidence.provider || 'gemini',
+            model: lastEvidence.model || null,
+            externalTaskId: null,
+            generatedAt: new Date().toISOString(),
+            cost: lastEvidence.cost || {},
+            error: null,
+            intentionalSilence: false
+          };
+          productionData.timeline.audioGenerated = new Date().toISOString();
+          return audioPath;
+        }
+      }
+
+      // Single-shot fallback
       const ttsText = await fs.readFile(productionData.assets.script.ttsPath, 'utf8');
-      
-      // Generate audio using AI TTS and retain the provider evidence returned by the generator.
       const generatedPath = await this.aiVideoGenerator.generateTTSAudio(ttsText, audioPath);
       const evidence = this.aiVideoGenerator.lastNarrationResult || {};
       const usable = await this.aiVideoGenerator.isUsableAudioFile(generatedPath);
@@ -609,12 +911,17 @@ class ProductionManagementAgent {
       // Get file stats
       const stats = await fs.stat(finalVideoPath);
       
+      const aspectRatio = productionData.assets.video?.aspectRatio
+        || productionData.script?.aspectRatio
+        || (productionData.strategy?.requestedLengthKey === 'short' ? '9:16' : '16:9');
+
       productionData.assets.finalVideo = {
         path: finalVideoPath,
         fileSize: stats.size,
         duration: productionData.estimatedDuration,
         generatedWith: 'AI',
-        resolution: '1920x1080',
+        aspectRatio,
+        resolution: aspectRatio === '9:16' ? '1080x1920' : '1920x1080',
         format: 'mp4',
         provider: this.aiVideoGenerator.lastVideoResult || { actualProvider: 'slideshow', model: 'local-ffmpeg' }
       };
@@ -668,28 +975,20 @@ class ProductionManagementAgent {
     return ready[0] || null;
   }
 
-  // Helper method to create visual prompts from script content
+  // Helper method to create 1-to-1 object-first visual prompts per scene
   createVisualPromptsFromScript(script) {
-    const prompts = [];
-    
-    // Title prompt
-    prompts.push(`${script.title}, clear visual storytelling`);
-    
-    // Content-based prompts
-    if (script.mainContent && script.mainContent.sections) {
-      script.mainContent.sections.forEach(section => {
-        if (section.title) {
-          prompts.push(`${section.title}, relevant explanatory visual`);
-        }
-      });
-    }
-    
-    // Ensure we have at least 3 prompts
-    while (prompts.length < 3) {
-      prompts.push(`${script.title || 'Video topic'}, supporting explanatory visual`);
-    }
-    
-    return prompts.slice(0, 5); // Limit to 5 for cost control
+    return scriptScenes(script || {}).map(scene => ({
+      topic: script?.metadata?.strategy?.topic || script?.title || '',
+      label: scene.label,
+      scriptText: scene.scriptText,
+      prompt: scene.prompt,
+      secondaryPrompt: scene.secondaryPrompt || null,
+      beatPrompts: Array.isArray(scene.beatPrompts) ? scene.beatPrompts : [],
+      beatTexts: Array.isArray(scene.beatTexts) ? scene.beatTexts : [],
+      beatSpecs: Array.isArray(scene.beatSpecs) ? scene.beatSpecs : [],
+      hasCustomPrompt: Boolean(scene.hasCustomPrompt),
+      callouts: Array.isArray(scene.callouts) ? scene.callouts : []
+    }));
   }
 
   // Fallback simulation methods

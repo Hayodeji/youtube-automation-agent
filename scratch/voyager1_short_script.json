@@ -1,0 +1,23 @@
+[
+  {
+    "index": 0,
+    "label": "The Hook",
+    "text": "Right now, a spacecraft launched in 1977 is over fifteen billion miles from Earth—and it's still flying."
+  },
+  {
+    "index": 1,
+    "label": "The Speed & Signal Lag",
+    "text": "Voyager 1 rockets through interstellar space at thirty-eight thousand miles per hour, yet one radio signal takes over twenty-two hours just to reach us."
+  },
+  {
+    "index": 2,
+    "label": "The Power Limit",
+    "text": "Powered by decaying plutonium, its instruments are slowly shutting down—and by the 2030s, it will go completely silent."
+  },
+  {
+    "index": 3,
+    "label": "The Infinite Horizon",
+    "text": "Even after it goes dark, Voyager 1 will drift through the Milky Way for billions of years, carrying Earth's Golden Record."
+  }
+]
+

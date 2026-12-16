@@ -57,6 +57,13 @@ class SEOOptimizerAgent {
       // Generate end screen elements
       const endScreen = await this.generateEndScreenStrategy();
       
+      if (strategy?.preferredTitle) {
+        title = String(strategy.preferredTitle).trim().slice(0, 100);
+      }
+
+      // Append verified research source citations cleanly when absent
+      description = this.appendResearchSources(description, strategy, script);
+
       // Calculate SEO score
       const seoScore = await this.calculateSEOScore(title, description, tags);
       
@@ -95,13 +102,21 @@ class SEOOptimizerAgent {
       return null;
     }
 
-    const prompt = `You are optimizing YouTube metadata.
+    const prompt = `You are optimizing YouTube metadata for the channel "BunnyTales Studio".
+Channel identity: Science and history mysteries told by a 3D animated Bunny Explorer. Warm, curious, cinematic storytelling. NOT a tutorial or self-help channel.
 Return only valid JSON with this exact shape:
 {
   "title": "SEO title under 100 characters",
   "description": "YouTube description with useful summary and timestamps if relevant",
   "tags": ["tag"]
 }
+
+TITLE RULES (strictly enforced):
+- Write a curiosity-driven question or mystery reveal — NOT a "how to" guide or self-help promise.
+- NEVER use patterns like "How to Master...", "in 30 Days", "Ultimate Guide", "Tips & Tricks", "You Need to Know", "Step by Step".
+- ALWAYS frame it as a fascinating mystery, surprising fact, or historical/scientific question.
+- Use ONE relevant emoji near the end (e.g. 🌊 🏛️ 🚀 🌍 ⚡ 🔬).
+- Good examples: "How Does the Internet Travel Across the Ocean? 🌊", "Why Roman Concrete Is Stronger Than Modern Cement! 🏛️", "The Ancient Secret Behind the Great Pyramid's Perfect Alignment 🌟"
 
 Video title: ${script.title}
 Topic: ${strategy.topic}
@@ -133,6 +148,37 @@ Keep tags under YouTube's 500 character total guidance. Avoid fabricated statist
       this.logger.warn(`AI SEO optimization failed; using template fallback: ${error.message}`);
       return null;
     }
+  }
+
+  appendResearchSources(description = '', strategy = {}, script = {}) {
+    const base = String(description || '').trim();
+    if (/^sources\s*:/im.test(base)) return base.slice(0, 5000);
+
+    const seen = new Set();
+    const entries = [];
+    for (const src of strategy?.researchSources || []) {
+      const url = String(src?.url || '').trim();
+      if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+      seen.add(url);
+      const label = String(src?.title || '').trim();
+      entries.push(label ? `- ${label}: ${url}` : `- ${url}`);
+    }
+    for (const claim of script?.claims || []) {
+      for (const rawUrl of claim?.sourceUrls || []) {
+        const url = String(rawUrl || '').trim();
+        if (!/^https?:\/\//i.test(url) || seen.has(url)) continue;
+        seen.add(url);
+        entries.push(`- ${url}`);
+      }
+    }
+    if (!entries.length) return base.slice(0, 5000);
+
+    const block = `\n\nSources:\n${entries.slice(0, 8).join('\n')}`;
+    if (base.length + block.length <= 5000) {
+      return `${base}${block}`;
+    }
+    const maxBase = Math.max(0, 5000 - block.length);
+    return `${base.slice(0, maxBase).trim()}${block}`.slice(0, 5000);
   }
 
   parseAIJsonResponse(response) {

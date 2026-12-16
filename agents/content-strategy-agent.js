@@ -468,7 +468,7 @@ Return only valid JSON with this exact shape:
 }
 
 Requested topic: ${requestedTopic || 'none'}
-Trending topics available: ${trendingTopics || 'Technology Trends'}
+${requestedTopic ? 'Keep the Requested topic exact and verbatim in the "topic" field without appending extra words.' : `Trending topics available: ${trendingTopics || 'Technology Trends'}`}
 Channel target audience: ${process.env.TARGET_AUDIENCE || 'General audience interested in educational content'}
 Avoid fabricated claims and unsupported numbers.`;
 
@@ -478,7 +478,7 @@ Avoid fabricated claims and unsupported numbers.`;
         temperature: 0.7
       });
       const parsed = this.parseAIJsonResponse(response);
-      const topic = String(parsed.topic || requestedTopic || '').trim();
+      const topic = requestedTopic ? String(requestedTopic).trim() : String(parsed.topic || '').trim();
 
       if (!topic) {
         throw new Error('AI strategy response missing topic');

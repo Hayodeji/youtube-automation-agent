@@ -483,6 +483,7 @@ class Database {
         rights_confirmed INTEGER DEFAULT 0,
         provenance_source_ids TEXT NOT NULL DEFAULT '[]',
         contains_synthetic_media INTEGER DEFAULT 0,
+        callouts TEXT NOT NULL DEFAULT '[]',
         estimated_cost TEXT NOT NULL DEFAULT '{}',
         actual_cost TEXT NOT NULL DEFAULT '{}',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
@@ -635,7 +636,8 @@ class Database {
       narration_task_id: 'TEXT',
       narration_error: 'TEXT',
       narration_generated_at: 'TEXT',
-      narration_cost: "TEXT NOT NULL DEFAULT '{}'"
+      narration_cost: "TEXT NOT NULL DEFAULT '{}'",
+      callouts: "TEXT NOT NULL DEFAULT '[]'"
     });
     await this.ensureColumns('channel_strategies', {
       primary_kpi: "TEXT DEFAULT 'views'",
@@ -876,6 +878,89 @@ class Database {
 
   async updateProductionStatus(productionId, status) {
     await this.executeQuery('UPDATE productions SET status = ? WHERE id = ?', [status, productionId]);
+  }
+
+  async deleteUnpublishedProduction(productionId) {
+    const row = await this.getRow('SELECT * FROM productions WHERE id = ?', [productionId]);
+    if (!row) return null;
+
+    const schedules = await this.getAllRows(
+      'SELECT id, status, youtube_id FROM publish_schedule WHERE production_id = ?',
+      [productionId]
+    );
+    const lockedStatuses = new Set(['published', 'uploading', 'uploaded', 'reconciliation_required']);
+    const isLocked = row.status === 'published' || schedules.some(
+      s => lockedStatuses.has(s.status) || Boolean(s.youtube_id)
+    );
+    if (isLocked) {
+      const error = new Error('Published or uploading videos cannot be deleted from the pipeline');
+      error.status = 409;
+      throw error;
+    }
+
+    const sceneRows = await this.getAllRows(
+      'SELECT asset_path, audio_path FROM production_scenes WHERE production_id = ?',
+      [productionId]
+    );
+    const shortRows = await this.getAllRows(
+      'SELECT output_path, captions_path FROM shorts_clips WHERE production_id = ?',
+      [productionId]
+    );
+
+    await this.executeQuery('BEGIN TRANSACTION');
+    try {
+      await this.executeQuery(
+        `DELETE FROM discoverability_findings
+         WHERE audit_id IN (SELECT id FROM discoverability_audits WHERE production_id = ?)`,
+        [productionId]
+      );
+      await this.executeQuery('DELETE FROM discoverability_audits WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM production_scene_revisions WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM production_scenes WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM shorts_clips WHERE production_id = ?', [productionId]);
+      await this.executeQuery(
+        `DELETE FROM experiment_samples
+         WHERE experiment_id IN (SELECT id FROM growth_experiments WHERE production_id = ?)`,
+        [productionId]
+      );
+      await this.executeQuery(
+        `DELETE FROM experiment_arms
+         WHERE experiment_id IN (SELECT id FROM growth_experiments WHERE production_id = ?)`,
+        [productionId]
+      );
+      await this.executeQuery('DELETE FROM growth_experiments WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM content_provenance WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM content_reviews WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM production_snapshots WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM publish_schedule WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM media_generation_tasks WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM retention_snapshots WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM performance_snapshots WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM engagement_insights WHERE production_id = ?', [productionId]);
+      await this.executeQuery(
+        `DELETE FROM generation_checkpoints
+         WHERE job_id IN (SELECT id FROM generation_jobs WHERE production_id = ?)`,
+        [productionId]
+      );
+      await this.executeQuery('DELETE FROM generation_jobs WHERE production_id = ?', [productionId]);
+      await this.executeQuery('DELETE FROM productions WHERE id = ?', [productionId]);
+      await this.executeQuery('COMMIT');
+    } catch (error) {
+      await this.executeQuery('ROLLBACK').catch(() => {});
+      throw error;
+    }
+
+    const assets = JSON.parse(row.assets || '{}');
+    const fileCandidates = [
+      assets?.finalVideo?.path,
+      assets?.audio?.path,
+      assets?.captions?.path,
+      assets?.thumbnail?.path,
+      ...sceneRows.flatMap(s => [s.asset_path, s.audio_path]),
+      ...shortRows.flatMap(s => [s.output_path, s.captions_path])
+    ].filter(Boolean);
+
+    return { id: productionId, deleted: true, fileCandidates };
   }
 
   async getProductionBundle(productionId) {
@@ -1135,8 +1220,8 @@ class Database {
           narration_generated_at, narration_cost, provider, model,
           external_task_id, status, narration_status, revision, locked,
           rights_confirmed, provenance_source_ids, contains_synthetic_media,
-          estimated_cost, actual_cost
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          callouts, estimated_cost, actual_cost
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id, productionId, position, scene.label, scene.scriptText || '', scene.prompt || '', scene.duration,
           scene.assetType || 'missing', scene.assetOrigin || 'generated', scene.assetPath || null,
@@ -1146,6 +1231,7 @@ class Database {
           scene.status || 'ready', scene.narrationStatus || 'current', scene.revision || 1,
           scene.locked ? 1 : 0, scene.rightsConfirmed ? 1 : 0,
           JSON.stringify(scene.provenanceSourceIds || []), scene.containsSyntheticMedia ? 1 : 0,
+          JSON.stringify(Array.isArray(scene.callouts) ? scene.callouts : []),
           JSON.stringify(scene.estimatedCost || {}), JSON.stringify(scene.actualCost || {})
         ]
       );
@@ -1180,7 +1266,7 @@ class Database {
         narration_generated_at = ?, narration_cost = ?, provider = ?,
         model = ?, external_task_id = ?, status = ?, narration_status = ?, revision = ?,
         locked = ?, rights_confirmed = ?, provenance_source_ids = ?,
-        contains_synthetic_media = ?, estimated_cost = ?, actual_cost = ?,
+        contains_synthetic_media = ?, callouts = ?, estimated_cost = ?, actual_cost = ?,
         updated_at = datetime('now')
        WHERE production_id = ? AND id = ?`,
       [
@@ -1192,6 +1278,7 @@ class Database {
         next.status || 'ready', next.narrationStatus || 'current', next.revision || 1,
         next.locked ? 1 : 0, next.rightsConfirmed ? 1 : 0,
         JSON.stringify(next.provenanceSourceIds || []), next.containsSyntheticMedia ? 1 : 0,
+        JSON.stringify(Array.isArray(next.callouts) ? next.callouts : []),
         JSON.stringify(next.estimatedCost || {}), JSON.stringify(next.actualCost || {}),
         productionId, sceneId
       ]
@@ -1271,6 +1358,7 @@ class Database {
       rightsConfirmed: Boolean(row.rights_confirmed),
       provenanceSourceIds: JSON.parse(row.provenance_source_ids || '[]'),
       containsSyntheticMedia: Boolean(row.contains_synthetic_media),
+      callouts: JSON.parse(row.callouts || '[]'),
       estimatedCost: JSON.parse(row.estimated_cost || '{}'),
       actualCost: JSON.parse(row.actual_cost || '{}')
     };
@@ -1377,6 +1465,11 @@ class Database {
       `UPDATE operator_runs SET status = 'interrupted', stage = 'interrupted',
        error = 'The application restarted before this operator run finished', updated_at = datetime('now'),
        completed_at = datetime('now') WHERE status IN ('queued', 'running', 'cancelling')`
+    );
+    await this.executeQuery(
+      `UPDATE shorts_clips SET status = 'failed',
+       error = 'The application restarted before this Short finished rendering', updated_at = datetime('now')
+       WHERE status = 'rendering'`
     );
   }
 

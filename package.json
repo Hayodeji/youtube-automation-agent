@@ -24,6 +24,10 @@
   "dependencies": {
     "@google-cloud/local-auth": "^3.0.0",
     "@google/genai": "^2.9.0",
+    "@remotion/bundler": "^4.0.548",
+    "@remotion/captions": "^4.0.548",
+    "@remotion/install-whisper-cpp": "^4.0.548",
+    "@remotion/renderer": "^4.0.548",
     "axios": "^1.7.0",
     "chalk": "^4.1.2",
     "dotenv": "^16.3.1",
@@ -36,6 +40,9 @@
     "node-cron": "^3.0.2",
     "openai": "^6.0.0",
     "playwright": "^1.54.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "^4.0.548",
     "replicate": "^1.4.0",
     "sharp": "^0.34.5",
     "sqlite3": "^5.1.6",
@@ -46,8 +53,11 @@
   },
   "devDependencies": {
     "@eslint/js": "9.39.4",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "eslint": "9.39.4",
-    "nodemon": "^3.0.2"
+    "nodemon": "^3.0.2",
+    "typescript": "^7.0.2"
   },
   "engines": {
     "node": ">=18.17.0"

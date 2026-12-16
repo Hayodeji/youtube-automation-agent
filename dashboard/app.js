@@ -50,12 +50,30 @@ async function api(url, options = {}, retry = true) {
   return data;
 }
 
+function setContentDialogFeedback(message = '', type = 'error') {
+  const feedback = $('#content-dialog-feedback');
+  if (!feedback) return;
+  if (!message) {
+    feedback.textContent = '';
+    feedback.className = 'dialog-feedback hidden';
+    return;
+  }
+  feedback.textContent = message;
+  feedback.className = `dialog-feedback ${type === 'success' ? 'success' : 'error'}`;
+}
+
 function showToast(message, type = 'success') {
   const toast = $('#toast');
   toast.textContent = message;
   toast.className = `toast ${type}`;
+  if ($('#content-dialog')?.open) setContentDialogFeedback(message, type);
+  if (!toast.hasAttribute('popover')) toast.setAttribute('popover', 'manual');
+  try { if (toast.matches(':popover-open')) toast.hidePopover(); toast.showPopover(); } catch { /* popover fallback */ }
   clearTimeout(ui.toastTimer);
-  ui.toastTimer = setTimeout(() => toast.classList.add('hidden'), 4200);
+  ui.toastTimer = setTimeout(() => {
+    toast.classList.add('hidden');
+    try { if (toast.matches(':popover-open')) toast.hidePopover(); } catch { /* ignore */ }
+  }, 4200);
 }
 
 function empty(message) {
@@ -325,11 +343,16 @@ function renderPipeline(items) {
   container.innerHTML = filtered.map(item => {
     const state = item.schedule_status || item.review_status || item.status;
     const next = nextAction(item);
+    const canDelete = !['published', 'uploading', 'uploaded', 'reconciliation_required'].includes(item.schedule_status)
+      && item.status !== 'published' && !item.youtube_url;
     return `<article class="pipeline-item" data-open-content="${escapeHTML(item.id)}">
       <div class="pipeline-title"><strong>${escapeHTML(item.title)}</strong><span>${escapeHTML(item.topic || 'No topic recorded')} · ${formatDate(item.created_at)}</span></div>
       <div class="pipeline-col"><span>State</span><strong>${statusChip(state)}</strong></div>
       <div class="pipeline-col"><span>Quality</span><strong>${qualityScore(item.qualityChecks)} / 100</strong></div>
-      <button class="button secondary small">${escapeHTML(next)} →</button>
+      <div class="pipeline-actions">
+        <button type="button" class="button secondary small">${escapeHTML(next)} →</button>
+        ${canDelete ? `<button type="button" class="button danger small" data-delete-content="${escapeHTML(item.id)}" title="Delete unpublished video">Delete</button>` : ''}
+      </div>
     </article>`;
   }).join('');
 }
@@ -935,7 +958,7 @@ function renderSourceEditor(source = {}, disabled = false) {
 function renderClaimEditor(claim = {}, sources = [], disabled = false) {
   const linked = new Set(claim.sourceIds || []);
   return `<article class="provenance-item ${claim.riskLevel === 'high' ? 'high-risk' : ''}" data-provenance-claim data-id="${escapeHTML(claim.id || '')}">
-    <div class="provenance-item-heading"><strong>Factual claim</strong><button type="button" class="text-button danger-text" data-remove-provenance ${disabled ? 'disabled' : ''}>Remove</button></div>
+    <div class="provenance-item-heading"><strong>Factual claim</strong><div style="display:flex;gap:10px;align-items:center;">${claim.status === 'pending' && !disabled ? '<button type="button" class="text-button" data-waive-claim>Quick waive</button>' : ''}<button type="button" class="text-button danger-text" data-remove-provenance ${disabled ? 'disabled' : ''}>Remove</button></div></div>
     <label><span>Claim</span><textarea data-field="text" rows="3" maxlength="1000" required ${disabled ? 'disabled' : ''}>${escapeHTML(claim.text || '')}</textarea></label>
     <div class="form-grid two">
       <label><span>Risk</span><select data-field="riskLevel" ${disabled ? 'disabled' : ''}>${selectOptions([
@@ -1022,7 +1045,7 @@ function renderSceneEditor(item, canReview = true) {
             ? `<video controls preload="metadata"><source src="${escapeHTML(scene.assetUrl)}"></video>`
             : `<img src="${escapeHTML(scene.assetUrl)}" alt="${escapeHTML(scene.label)} scene asset">`
           : '<div class="preview-placeholder">No scene asset</div>';
-        return `<article class="scene-card ${scene.locked ? 'locked' : ''}" data-scene-card="${escapeHTML(scene.id)}">
+        return `<article class="scene-card ${scene.locked ? 'locked' : ''}" data-scene-card="${escapeHTML(scene.id)}" ${!disabled ? 'data-scene-dropzone="true"' : ''}>
           <div class="scene-card-top">
             <div class="scene-preview">${preview}<span class="scene-number">${index + 1}</span></div>
             <div class="scene-identity">
@@ -1033,10 +1056,11 @@ function renderSceneEditor(item, canReview = true) {
           </div>
           <label><span>Narration</span><textarea data-scene-field="scriptText" rows="4" maxlength="10000" ${disabled ? 'disabled' : ''}>${escapeHTML(scene.scriptText)}</textarea></label>
           <label><span>Visual prompt</span><textarea data-scene-field="prompt" rows="3" maxlength="2000" ${disabled ? 'disabled' : ''}>${escapeHTML(scene.prompt)}</textarea></label>
+          <label><span>HUD Callouts (JSON — bracket-pointer / connector / badge) ${!disabled ? '<button type="button" class="text-button" data-add-callout style="margin-left:8px;">+ Add HUD Callout</button>' : ''}</span><textarea data-scene-field="callouts" rows="2" placeholder='[{"label":"Chorobates","style":"bracket-pointer","anchor":{"x":0.4,"y":0.45},"labelPos":{"x":0.65,"y":0.28},"triggerWord":""}]' ${disabled ? 'disabled' : ''}>${escapeHTML(JSON.stringify(scene.callouts || []))}</textarea></label>
           ${verifiedSources.length ? `<fieldset class="source-checklist scene-sources" ${disabled ? 'disabled' : ''}><legend>Verified evidence linked to this narration</legend>${verifiedSources.map(source => `<label><input type="checkbox" data-scene-source value="${escapeHTML(source.id)}" ${sourceIds.has(source.id) ? 'checked' : ''}> ${escapeHTML(source.title)}</label>`).join('')}</fieldset>` : ''}
           <div class="scene-options">
             <label class="toggle"><input type="checkbox" data-scene-factual checked ${disabled ? 'disabled' : ''}><span></span> Narration changes may contain factual claims</label>
-            <span>Visual: ${escapeHTML(scene.provider || 'local')} ${scene.model ? `· ${escapeHTML(scene.model)}` : ''}</span>
+            <span>Visual: ${escapeHTML(scene.provider || 'local')} ${scene.model ? `· ${escapeHTML(scene.model)}` : ''} · Drop Google Flow .mp4 onto card</span>
           </div>
           <div class="scene-narration-evidence"><span>Narration: ${escapeHTML(scene.narrationProvider || 'not generated')}${scene.narrationModel ? ` · ${escapeHTML(scene.narrationModel)}` : ''}${scene.narrationTaskId ? ` · task ${escapeHTML(scene.narrationTaskId)}` : ''}</span>${scene.narrationError ? `<span class="danger-text">${escapeHTML(scene.narrationError)}</span>` : ''}</div>
           ${canReview ? `<div class="scene-actions">
@@ -1045,7 +1069,7 @@ function renderSceneEditor(item, canReview = true) {
             <button type="button" class="text-button approve" data-scene-save ${disabled ? 'disabled' : ''}>Save scene</button>
             <button type="button" class="text-button" data-scene-narration ${disabled ? 'disabled' : ''}>Regenerate narration only</button>
             <button type="button" class="text-button" data-scene-regenerate ${disabled ? 'disabled' : ''}>Regenerate scene</button>
-            <label class="text-button upload-button ${disabled ? 'disabled' : ''}">Replace asset<input type="file" data-scene-upload accept="image/png,image/jpeg,image/webp,video/mp4" ${disabled ? 'disabled' : ''}></label>
+            <label class="text-button upload-button ${disabled ? 'disabled' : ''}">Upload Flow .mp4 / Image<input type="file" data-scene-upload accept="image/png,image/jpeg,image/webp,video/mp4" ${disabled ? 'disabled' : ''}></label>
             <button type="button" class="text-button" data-scene-lock>${scene.locked ? 'Unlock' : 'Lock'}</button>
           </div>` : ''}
         </article>`;
@@ -1088,7 +1112,11 @@ function renderShortsStudio(item) {
           </div>
           <p class="short-rationale">${escapeHTML(clip.rationale || '')}${clip.error ? `<br><span class="danger-text">${escapeHTML(clip.error)}</span>` : ''}</p>
           ${clip.youtubeUrl ? `<a class="source-link" href="${escapeHTML(clip.youtubeUrl)}" target="_blank" rel="noopener">Open published Short ↗</a>` : ''}
-          ${!locked ? `<div class="short-actions"><button type="button" class="text-button" data-short-save>Save draft</button><button type="button" class="button secondary small" data-short-render>${rendered ? 'Render again' : 'Render 9:16'}</button><button type="button" class="button primary small" data-short-approve ${!parentApproved || clip.status !== 'rendered' ? 'disabled' : ''} title="${!parentApproved ? 'Approve the source production first' : clip.status !== 'rendered' ? 'Render this Short first' : 'Confirm and schedule this Short'}">Approve &amp; schedule</button></div>` : ''}
+          ${!locked
+            ? `<div class="short-actions"><button type="button" class="text-button" data-short-save ${clip.status === 'rendering' ? 'disabled' : ''}>Save draft</button><button type="button" class="button secondary small" data-short-render ${clip.status === 'rendering' ? 'disabled' : ''}>${clip.status === 'rendering' ? 'Rendering 9:16…' : rendered ? 'Render again' : 'Render 9:16'}</button><button type="button" class="button secondary small" data-short-approve ${!parentApproved || clip.status !== 'rendered' ? 'disabled' : ''} title="${!parentApproved ? 'Approve the source production first' : clip.status !== 'rendered' ? 'Render this Short first' : 'Confirm and schedule this Short'}">Approve &amp; schedule</button><button type="button" class="button primary small" data-short-publish-now ${!parentApproved || clip.status !== 'rendered' ? 'disabled' : ''} title="${!parentApproved ? 'Approve the source production first' : clip.status !== 'rendered' ? 'Render this Short first' : 'Upload and publish this Short to YouTube now'}">Publish now</button></div>`
+            : clip.status === 'scheduled'
+              ? `<div class="short-actions"><button type="button" class="button primary small" data-short-publish-now>Publish Short now</button></div>`
+              : ''}
         </div>
       </article>`;
     }).join('')}</div>` : '<p class="empty-inline">No Short drafts yet. Create three candidates from the current scene timeline without calling a paid provider.</p>'}
@@ -1105,16 +1133,21 @@ async function openContent(productionId) {
     const tags = data.tags || item.seo?.tags || [];
     const publishTime = item.schedule?.publish_time || data.publishTime || item.scheduled_publish_time;
     const canReview = !['published'].includes(item.schedule?.status);
+    const canDelete = !['published', 'uploading', 'uploaded', 'reconciliation_required'].includes(item.schedule?.status)
+      && item.status !== 'published' && !item.schedule?.youtube_id;
     const experiment = data.packagingExperiment;
     const selectedTitleVariant = Number(data.selectedTitleVariant || 0);
     const selectedThumbnailVariant = Number(data.selectedThumbnailVariant || 0);
     const privacyStatus = data.privacyStatus || item.schedule?.privacy_status || 'public';
+    const isVertical = item.assets?.finalVideo?.aspectRatio === '9:16'
+      || item.assets?.video?.aspectRatio === '9:16'
+      || item.script?.aspectRatio === '9:16';
     $('#content-detail').innerHTML = `
       <div class="dialog-heading"><div><p class="eyebrow">CONTENT REVIEW</p><h2>${escapeHTML(title)}</h2><div class="meta-line">${statusChip(item.schedule?.status || item.review_status || item.status)} · Quality ${qualityScore(item.qualityChecks)}%</div></div><button type="button" class="close-button" data-close>×</button></div>
       <form id="content-review-form" class="editor content-review-editor">
         <div class="content-layout">
           <div>
-            <div class="preview">${item.assetUrls.video ? `<video controls preload="metadata" poster="${item.assetUrls.thumbnail || ''}"><source src="${item.assetUrls.video}" type="video/mp4"></video>` : item.assetUrls.thumbnail ? `<img src="${item.assetUrls.thumbnail}" alt="Generated thumbnail">` : '<div class="preview-placeholder">No playable preview was produced.</div>'}</div>
+            <div class="preview ${isVertical ? 'vertical' : ''}">${item.assetUrls.video ? `<video controls preload="metadata" poster="${item.assetUrls.thumbnail || ''}"><source src="${item.assetUrls.video}" type="video/mp4"></video>` : item.assetUrls.thumbnail ? `<img src="${item.assetUrls.thumbnail}" alt="Generated thumbnail">` : '<div class="preview-placeholder">No playable preview was produced.</div>'}</div>
             <div class="quality-grid">${(item.qualityChecks || []).map(check => `<div class="quality-check ${check.passed ? 'pass' : 'fail'}">${check.passed ? '✓' : '×'} ${escapeHTML(check.message)}</div>`).join('') || '<div class="quality-check">No quality results recorded.</div>'}</div>
             ${item.review_notes ? `<p class="callout">${escapeHTML(item.review_notes)}</p>` : ''}
           </div>
@@ -1138,13 +1171,17 @@ async function openContent(productionId) {
             <label><span>Privacy</span><select name="privacyStatus"><option value="public" ${privacyStatus === 'public' ? 'selected' : ''}>Public</option><option value="unlisted" ${privacyStatus === 'unlisted' ? 'selected' : ''}>Unlisted</option><option value="private" ${privacyStatus === 'private' ? 'selected' : ''}>Private</option></select></label>
           </div>
           <div class="sticky-compliance-bar">
-            <div class="settings-row" style="margin: 0; display: flex; gap: 16px;">
-              <label class="toggle"><input name="factChecked" type="checkbox" ${data.factChecked ? 'checked' : ''}><span></span> Facts reviewed</label>
-              <label class="toggle"><input name="rightsConfirmed" type="checkbox" ${data.rightsConfirmed ? 'checked' : ''}><span></span> Rights confirmed</label>
-            </div>
-            <div class="form-actions" style="margin: 0; display: flex; gap: 8px; flex-wrap: wrap;">
-              ${item.schedule && !['published', 'uploading', 'uploaded', 'reconciliation_required'].includes(item.schedule.status) ? `<button type="button" class="button secondary" data-reschedule-content="${escapeHTML(item.id)}">Reschedule</button><button type="button" class="button primary" data-publish-now-content="${escapeHTML(item.id)}">Publish now</button><button type="button" class="button danger" data-delete-schedule="${escapeHTML(item.id)}">Delete schedule</button>` : ''}
-              ${canReview ? `<button type="button" class="button primary" data-approve-content="${escapeHTML(item.id)}">Approve & schedule</button><button type="button" class="button secondary" data-save-content="${escapeHTML(item.id)}">Save draft</button><button type="button" class="button danger" data-reject-content="${escapeHTML(item.id)}">Reject</button><button type="button" class="button ghost" data-retry-content="${escapeHTML(item.id)}">Regenerate</button>` : `<a class="button secondary" href="${escapeHTML(item.schedule?.youtube_url || '#')}" target="_blank" rel="noopener">Open on YouTube</a><button type="button" class="button primary" data-republish-content="${escapeHTML(item.id)}">Re-upload to YouTube</button>`}
+            <div id="content-dialog-feedback" class="dialog-feedback hidden" role="alert"></div>
+            <div class="sticky-compliance-row">
+              <div class="settings-row" style="margin: 0; display: flex; gap: 16px;">
+                <label class="toggle"><input name="factChecked" type="checkbox" ${data.factChecked ? 'checked' : ''}><span></span> Facts reviewed</label>
+                <label class="toggle"><input name="rightsConfirmed" type="checkbox" ${data.rightsConfirmed ? 'checked' : ''}><span></span> Rights confirmed</label>
+              </div>
+              <div class="form-actions" style="margin: 0; display: flex; gap: 8px; flex-wrap: wrap;">
+                ${item.schedule && !['published', 'uploading', 'uploaded', 'reconciliation_required'].includes(item.schedule.status) ? `<button type="button" class="button secondary" data-reschedule-content="${escapeHTML(item.id)}">Reschedule</button><button type="button" class="button primary" data-publish-now-content="${escapeHTML(item.id)}">Publish now</button><button type="button" class="button danger" data-delete-schedule="${escapeHTML(item.id)}">Delete schedule</button>` : ''}
+                ${canReview ? `<button type="button" class="button primary" data-approve-content="${escapeHTML(item.id)}">Approve & schedule</button><button type="button" class="button secondary" data-save-content="${escapeHTML(item.id)}">Save draft</button><button type="button" class="button danger" data-reject-content="${escapeHTML(item.id)}">Reject</button><button type="button" class="button ghost" data-retry-content="${escapeHTML(item.id)}">Regenerate</button>` : `<a class="button secondary" href="${escapeHTML(item.schedule?.youtube_url || '#')}" target="_blank" rel="noopener">Open on YouTube</a><button type="button" class="button primary" data-republish-content="${escapeHTML(item.id)}">Re-upload to YouTube</button>`}
+                ${canDelete ? `<button type="button" class="button danger" data-delete-content="${escapeHTML(item.id)}">Delete</button>` : ''}
+              </div>
             </div>
           </div>
       </form>`;
@@ -1182,11 +1219,22 @@ function contentFormData() {
 }
 
 function sceneFormData(card) {
+  let callouts = [];
+  const rawCallouts = card.querySelector('[data-scene-field="callouts"]')?.value?.trim();
+  if (rawCallouts) {
+    try {
+      const parsed = JSON.parse(rawCallouts);
+      if (Array.isArray(parsed)) callouts = parsed;
+    } catch (_err) {
+      throw new Error('HUD Callouts must be a valid JSON array.');
+    }
+  }
   return {
     label: card.querySelector('[data-scene-field="label"]').value,
     duration: Number(card.querySelector('[data-scene-field="duration"]').value),
     scriptText: card.querySelector('[data-scene-field="scriptText"]').value,
     prompt: card.querySelector('[data-scene-field="prompt"]').value,
+    callouts,
     provenanceSourceIds: Array.from(card.querySelectorAll('[data-scene-source]:checked')).map(input => input.value),
     factualChange: card.querySelector('[data-scene-factual]')?.checked !== false
   };
@@ -1316,6 +1364,18 @@ document.addEventListener('click', async event => {
   const go = event.target.closest('[data-go]');
   if (go) return switchView(go.dataset.go);
   if (event.target.closest('[data-close]')) return event.target.closest('dialog').close();
+
+  const deleteContent = event.target.closest('[data-delete-content]');
+  if (deleteContent) {
+    event.stopPropagation();
+    if (!confirm('Delete this unpublished video from the pipeline? Its draft and local assets will be removed.')) return;
+    try {
+      await mutate(`/api/content/${encodeURIComponent(deleteContent.dataset.deleteContent)}`, 'DELETE', undefined, 'Unpublished video deleted from pipeline.');
+      const dialog = $('#content-dialog');
+      if (dialog?.open) dialog.close();
+    } catch (_error) { /* toast already shown */ }
+    return;
+  }
 
   const open = event.target.closest('[data-open-content]');
   if (open) return openContent(open.dataset.openContent);
@@ -1491,26 +1551,57 @@ document.addEventListener('click', async event => {
     return;
   }
 
-  const shortAction = event.target.closest('[data-short-save], [data-short-render], [data-short-approve]');
+  const shortAction = event.target.closest('[data-short-save], [data-short-render], [data-short-approve], [data-short-publish-now]');
   if (shortAction) {
     const card = shortAction.closest('[data-short-card]');
     const productionId = $('#content-review-form')?.dataset.productionId;
     const clipId = card?.dataset.shortCard;
     if (!productionId || !clipId) return;
+    const prevText = shortAction.textContent;
+    shortAction.disabled = true;
     try {
       const values = shortFormData(card);
-      await api(`/api/content/${encodeURIComponent(productionId)}/shorts/${encodeURIComponent(clipId)}`, {
-        method: 'PATCH', body: JSON.stringify(values)
-      });
+      if (!shortAction.matches('[data-short-publish-now]') || !card.querySelector('[data-short-field="title"]')?.disabled) {
+        await api(`/api/content/${encodeURIComponent(productionId)}/shorts/${encodeURIComponent(clipId)}`, {
+          method: 'PATCH', body: JSON.stringify(values)
+        }).catch(() => {});
+      }
       if (shortAction.matches('[data-short-save]')) {
         await refreshContentDialog(productionId, 'Short draft saved.');
         return;
       }
       if (shortAction.matches('[data-short-render]')) {
+        shortAction.textContent = 'Rendering 9:16…';
         await api(`/api/content/${encodeURIComponent(productionId)}/shorts/${encodeURIComponent(clipId)}/render`, {
           method: 'POST', body: '{}'
         });
-        await refreshContentDialog(productionId, 'Vertical Short rendered locally with mobile captions.');
+        showToast('Rendering vertical 9:16 Short in background (~45–90s)…');
+        for (let attempt = 0; attempt < 90; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 2500));
+          const detail = await api(`/api/content/${encodeURIComponent(productionId)}`).catch(() => null);
+          if (!detail) continue;
+          const shortsList = Array.isArray(detail.shorts) ? detail.shorts : detail.content?.shorts;
+          const updatedClip = Array.isArray(shortsList) ? shortsList.find(c => c.id === clipId) : null;
+          if (!updatedClip || updatedClip.status !== 'rendering') {
+            await refreshContentDialog(
+              productionId,
+              updatedClip?.status === 'rendered'
+                ? 'Vertical Short rendered locally with mobile captions.'
+                : updatedClip?.error ? `Short render failed: ${updatedClip.error}` : null
+            );
+            return;
+          }
+        }
+        showToast('Short render is still running in the background; reopen this card in a moment to check.', 'error');
+        return;
+      }
+      if (shortAction.matches('[data-short-publish-now]')) {
+        if (!confirm(`Publish this Short to YouTube now (${values.privacyStatus || 'private'})?`)) return;
+        shortAction.textContent = 'Publishing…';
+        await api(`/api/content/${encodeURIComponent(productionId)}/shorts/${encodeURIComponent(clipId)}/publish-now`, {
+          method: 'POST', body: JSON.stringify({ ...values, confirmed: true })
+        });
+        await refreshContentDialog(productionId, 'Short published to YouTube.');
         return;
       }
       if (!confirm('Confirm the inherited evidence, media rights, privacy, and publish time for this Short?')) return;
@@ -1520,6 +1611,31 @@ document.addEventListener('click', async event => {
       await refreshContentDialog(productionId, 'Short approved and added to the publishing schedule.');
     } catch (error) {
       showToast(error.message, 'error');
+    } finally {
+      shortAction.disabled = false;
+      shortAction.textContent = prevText;
+    }
+    return;
+  }
+
+  const addCalloutBtn = event.target.closest('[data-add-callout]');
+  if (addCalloutBtn) {
+    event.preventDefault();
+    const card = addCalloutBtn.closest('[data-scene-card]');
+    const field = card?.querySelector('[data-scene-field="callouts"]');
+    if (field) {
+      let existing = [];
+      try { existing = JSON.parse(field.value || '[]'); } catch (_e) { existing = []; }
+      if (!Array.isArray(existing)) existing = [];
+      existing.push({
+        label: 'Key Term',
+        style: 'bracket-pointer',
+        anchor: { x: 0.42, y: 0.46 },
+        labelPos: { x: 0.65, y: 0.28 },
+        triggerWord: ''
+      });
+      field.value = JSON.stringify(existing, null, 2);
+      showToast('Added HUD callout template. Edit label & click Save scene.');
     }
     return;
   }
@@ -1638,6 +1754,23 @@ document.addEventListener('click', async event => {
   const removeProvenance = event.target.closest('[data-remove-provenance]');
   if (removeProvenance) {
     removeProvenance.closest('.provenance-item')?.remove();
+    setContentDialogFeedback('');
+    return;
+  }
+
+  const waiveClaim = event.target.closest('[data-waive-claim]');
+  if (waiveClaim) {
+    const card = waiveClaim.closest('[data-provenance-claim]');
+    if (card) {
+      const statusSelect = card.querySelector('[data-field="status"]');
+      const notesField = card.querySelector('[data-field="notes"]');
+      if (statusSelect) statusSelect.value = 'waived';
+      if (notesField && !notesField.value.trim()) {
+        notesField.value = 'Verified general science/engineering knowledge for educational storytelling.';
+      }
+      waiveClaim.remove();
+      setContentDialogFeedback('Claim waived with reviewer note. Click Save evidence review or Approve & schedule.', 'success');
+    }
     return;
   }
 
@@ -1658,11 +1791,34 @@ document.addEventListener('click', async event => {
 
   const approve = event.target.closest('[data-approve-content]');
   if (approve) {
+    const formData = contentFormData();
+    if (!formData.factChecked || !formData.rightsConfirmed) {
+      const msg = "Turn on both 'Facts reviewed' and 'Rights confirmed' before approving.";
+      setContentDialogFeedback(msg, 'error');
+      showToast(msg, 'error');
+      return;
+    }
+    const prevText = approve.textContent;
+    approve.disabled = true;
+    approve.textContent = 'Approving…';
+    setContentDialogFeedback('');
     try {
       await persistProvenance(approve.dataset.approveContent);
-      await mutate(`/api/content/${encodeURIComponent(approve.dataset.approveContent)}/approve`, 'POST', contentFormData(), 'Content approved and scheduled.');
+      await mutate(`/api/content/${encodeURIComponent(approve.dataset.approveContent)}/approve`, 'POST', formData, 'Content approved and scheduled.');
       $('#content-dialog').close();
-    } catch (_error) { /* toast already shown */ }
+    } catch (error) {
+      const failures = error.data?.quality?.blockingFailures || [];
+      if (failures.includes('provenance')) {
+        const msg = 'Blocked by Evidence review: resolve or click "Quick waive" on pending factual claims above, then click Approve & schedule again.';
+        setContentDialogFeedback(msg, 'error');
+        $('#provenance-claims')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } else {
+        setContentDialogFeedback(failures.length ? `${error.message}: ${failures.join(', ')}` : error.message, 'error');
+      }
+    } finally {
+      approve.disabled = false;
+      approve.textContent = prevText;
+    }
   }
 
   const reschedule = event.target.closest('[data-reschedule-content]');
@@ -1719,6 +1875,31 @@ document.addEventListener('click', async event => {
   if (retry && confirm('Generate a fresh version using the same topic?')) {
     await mutate(`/api/content/${encodeURIComponent(retry.dataset.retryContent)}/retry`, 'POST', {}, 'Regeneration started.').catch(() => {});
     $('#content-dialog').close();
+  }
+});
+
+document.addEventListener('dragover', event => {
+  const dropzone = event.target.closest('[data-scene-dropzone]');
+  if (!dropzone) return;
+  event.preventDefault();
+  dropzone.classList.add('drag-over');
+});
+
+document.addEventListener('dragleave', event => {
+  const dropzone = event.target.closest('[data-scene-dropzone]');
+  if (!dropzone) return;
+  if (!dropzone.contains(event.relatedTarget)) dropzone.classList.remove('drag-over');
+});
+
+document.addEventListener('drop', event => {
+  const dropzone = event.target.closest('[data-scene-dropzone]');
+  if (!dropzone) return;
+  event.preventDefault();
+  dropzone.classList.remove('drag-over');
+  const file = event.dataTransfer?.files?.[0];
+  const productionId = $('#content-review-form')?.dataset.productionId;
+  if (file && productionId) {
+    uploadSceneAsset(productionId, dropzone.dataset.sceneCard, file);
   }
 });
 

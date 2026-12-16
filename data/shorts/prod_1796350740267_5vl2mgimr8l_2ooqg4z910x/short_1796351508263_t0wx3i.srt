@@ -1,0 +1,71 @@
+1
+00:00:00,000 --> 00:00:02,576
+Have you ever wondered how your favorite
+
+2
+00:00:02,576 --> 00:00:05,152
+videos travel instantly from another continent across
+
+3
+00:00:05,152 --> 00:00:07,728
+thousands of miles of deep, dark ocean?
+
+4
+00:00:07,728 --> 00:00:10,304
+It all starts with hair-thin strands of
+
+5
+00:00:10,304 --> 00:00:12,881
+pure glass called optical fibers, which carry
+
+6
+00:00:12,881 --> 00:00:15,457
+our entire digital world as flashes of
+
+7
+00:00:15,457 --> 00:00:18,033
+laser light. Because light travels at incredible
+
+8
+00:00:18,033 --> 00:00:20,609
+speeds through glass, data can zoom across
+
+9
+00:00:20,609 --> 00:00:23,185
+vast distances in just fractions of a
+
+10
+00:00:23,185 --> 00:00:25,761
+second without losing its strength.
+
+11
+00:00:25,761 --> 00:00:28,337
+To survive the crushing pressure and hazards
+
+12
+00:00:28,337 --> 00:00:30,913
+of the ocean floor, these delicate glass
+
+13
+00:00:30,913 --> 00:00:33,489
+fibers are wrapped inside layers of copper
+
+14
+00:00:33,489 --> 00:00:36,066
+tubing, waterproof steel wire, and heavy polyethylene
+
+15
+00:00:36,066 --> 00:00:38,642
+armor. This rugged protective shield ensures the
+
+16
+00:00:38,642 --> 00:00:41,218
+cable can rest safely on the seabed
+
+17
+00:00:41,218 --> 00:00:43,794
+for decades, enduring freezing temperatures and total
+
+18
+00:00:43,794 --> 00:00:46,370
+darkness.

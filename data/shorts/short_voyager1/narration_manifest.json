@@ -1,0 +1,144 @@
+[
+  {
+    "index": 0,
+    "label": "The Hook",
+    "audioPath": "/home/w3irdsoul/Desktop/project/youtube-automation-agent/data/shorts/short_voyager1/audio/scene_0.mp3",
+    "duration": 8.64,
+    "subtitles": [
+      {
+        "text": "Right now,",
+        "start": 0,
+        "end": 1.0688659793814435
+      },
+      {
+        "text": "a spacecraft launched in",
+        "start": 1.0688659793814435,
+        "end": 2.939381443298969
+      },
+      {
+        "text": "1977 is over fifteen",
+        "start": 2.939381443298969,
+        "end": 4.453608247422681
+      },
+      {
+        "text": "billion miles from Earth—and",
+        "start": 4.453608247422681,
+        "end": 6.680412371134021
+      },
+      {
+        "text": "it's still flying.",
+        "start": 6.680412371134021,
+        "end": 8.64
+      }
+    ]
+  },
+  {
+    "index": 1,
+    "label": "The Speed & Signal Lag",
+    "audioPath": "/home/w3irdsoul/Desktop/project/youtube-automation-agent/data/shorts/short_voyager1/audio/scene_1.mp3",
+    "duration": 10.46,
+    "subtitles": [
+      {
+        "text": "Voyager 1 rockets through",
+        "start": 0,
+        "end": 1.6675362318840579
+      },
+      {
+        "text": "interstellar space at thirty-eight",
+        "start": 1.6675362318840579,
+        "end": 4.0172463768115945
+      },
+      {
+        "text": "thousand miles per hour,",
+        "start": 4.0172463768115945,
+        "end": 5.836376811594203
+      },
+      {
+        "text": "yet one radio signal",
+        "start": 5.836376811594203,
+        "end": 7.124927536231884
+      },
+      {
+        "text": "takes over twenty-two hours",
+        "start": 7.124927536231884,
+        "end": 8.944057971014493
+      },
+      {
+        "text": "just to reach us.",
+        "start": 8.944057971014493,
+        "end": 10.46
+      }
+    ]
+  },
+  {
+    "index": 2,
+    "label": "The Power Limit",
+    "audioPath": "/home/w3irdsoul/Desktop/project/youtube-automation-agent/data/shorts/short_voyager1/audio/scene_2.mp3",
+    "duration": 8.38,
+    "subtitles": [
+      {
+        "text": "Powered by decaying plutonium,",
+        "start": 0,
+        "end": 2.2648648648648653
+      },
+      {
+        "text": "its instruments are slowly",
+        "start": 2.2648648648648653,
+        "end": 4.001261261261262
+      },
+      {
+        "text": "shutting down—and by the",
+        "start": 4.001261261261262,
+        "end": 5.586666666666668
+      },
+      {
+        "text": "2030s, it will go",
+        "start": 5.586666666666668,
+        "end": 6.643603603603605
+      },
+      {
+        "text": "completely silent.",
+        "start": 6.643603603603605,
+        "end": 8.38
+      }
+    ]
+  },
+  {
+    "index": 3,
+    "label": "The Infinite Horizon",
+    "audioPath": "/home/w3irdsoul/Desktop/project/youtube-automation-agent/data/shorts/short_voyager1/audio/scene_3.mp3",
+    "duration": 7.78,
+    "subtitles": [
+      {
+        "text": "Even after it goes",
+        "start": 0,
+        "end": 1.0805555555555557
+      },
+      {
+        "text": "dark, Voyager 1 will",
+        "start": 1.0805555555555557,
+        "end": 2.3051851851851852
+      },
+      {
+        "text": "drift through the Milky",
+        "start": 2.3051851851851852,
+        "end": 3.745925925925926
+      },
+      {
+        "text": "Way for billions of",
+        "start": 3.745925925925926,
+        "end": 4.898518518518518
+      },
+      {
+        "text": "years, carrying Earth's",
+        "start": 4.898518518518518,
+        "end": 6.411296296296296
+      },
+      {
+        "text": "Golden Record.",
+        "start": 6.411296296296296,
+        "end": 7.779999999999999
+      }
+    ]
+  }
+]

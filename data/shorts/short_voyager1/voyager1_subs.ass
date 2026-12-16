@@ -1,0 +1,36 @@
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Sub,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H70000000,-1,0,0,0,100,100,1.5,0,1,3.5,1.5,2,80,80,400,1
+Style: CTA,Arial,34,&H0000FFFF,&H000000FF,&H00000000,&H88000000,-1,0,0,0,100,100,0,0,3,10,0,1,80,80,330,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.06,Sub,,0,0,0,,Right now,
+Dialogue: 0,0:00:01.06,0:00:02.93,Sub,,0,0,0,,a spacecraft launched in
+Dialogue: 0,0:00:02.93,0:00:04.45,Sub,,0,0,0,,1977 is over fifteen
+Dialogue: 0,0:00:04.45,0:00:06.68,Sub,,0,0,0,,billion miles from Earth—and
+Dialogue: 0,0:00:06.68,0:00:08.64,Sub,,0,0,0,,it's still flying.
+Dialogue: 0,0:00:08.64,0:00:10.30,Sub,,0,0,0,,Voyager 1 rockets through
+Dialogue: 0,0:00:10.30,0:00:12.65,Sub,,0,0,0,,interstellar space at thirty-eight
+Dialogue: 0,0:00:12.65,0:00:14.47,Sub,,0,0,0,,thousand miles per hour,
+Dialogue: 0,0:00:14.47,0:00:15.76,Sub,,0,0,0,,yet one radio signal
+Dialogue: 0,0:00:15.76,0:00:17.58,Sub,,0,0,0,,takes over twenty-two hours
+Dialogue: 0,0:00:17.58,0:00:19.10,Sub,,0,0,0,,just to reach us.
+Dialogue: 0,0:00:19.10,0:00:21.36,Sub,,0,0,0,,Powered by decaying plutonium,
+Dialogue: 0,0:00:21.36,0:00:23.10,Sub,,0,0,0,,its instruments are slowly
+Dialogue: 0,0:00:23.10,0:00:24.68,Sub,,0,0,0,,shutting down—and by the
+Dialogue: 0,0:00:24.68,0:00:25.74,Sub,,0,0,0,,2030s, it will go
+Dialogue: 0,0:00:25.74,0:00:27.48,Sub,,0,0,0,,completely silent.
+Dialogue: 0,0:00:27.48,0:00:28.56,Sub,,0,0,0,,Even after it goes
+Dialogue: 0,0:00:28.56,0:00:29.78,Sub,,0,0,0,,dark, Voyager 1 will
+Dialogue: 0,0:00:29.78,0:00:31.22,Sub,,0,0,0,,drift through the Milky
+Dialogue: 0,0:00:31.22,0:00:32.37,Sub,,0,0,0,,Way for billions of
+Dialogue: 0,0:00:32.37,0:00:33.89,Sub,,0,0,0,,years, carrying Earth's
+Dialogue: 0,0:00:33.89,0:00:35.26,Sub,,0,0,0,,Golden Record.
+Dialogue: 1,0:00:30.26,0:00:35.26,CTA,,0,0,0,,👇 Watch the full story below

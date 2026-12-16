@@ -120,7 +120,7 @@ class ThumbnailDesignerAgent {
     return {
       title: this.formatThumbnailTitle(script.title),
       style: isBunnyTales ? '3D animated edutainment adventure' : baseConcept.style,
-      primaryText: this.extractPrimaryText(script.title),
+      primaryText: this.extractPrimaryText(script.title, script),
       secondaryText: this.generateSecondaryText(script, isBunnyTales),
       elements,
       colors: {
@@ -144,31 +144,27 @@ class ThumbnailDesignerAgent {
     return title;
   }
 
-  extractPrimaryText(title) {
-    // Extract most impactful words
-    const impactWords = ['ultimate', 'complete', 'secret', 'truth', 'how', 'why', 'best', 'top', 'guide', 'master'];
-    const titleWords = title.toLowerCase().split(' ');
-    
-    const foundImpactWords = titleWords.filter(word => impactWords.includes(word));
-    
-    if (foundImpactWords.length > 0) {
-      return foundImpactWords[0].toUpperCase();
-    }
-    
-    // Extract numbers if present
-    const numbers = title.match(/\d+/);
-    if (numbers) {
-      return numbers[0];
-    }
-    
-    // Use first significant word
-    return titleWords.find(word => word.length > 4)?.toUpperCase() || 'WATCH';
+  extractPrimaryText(title = '', script = {}) {
+    const clean = String(title || '').replace(/[^\w\s$€£¥%()-]/g, ' ').replace(/\s+/g, ' ').trim();
+    const dollarMatch = `${clean} ${script?.hook?.text || ''}`.match(/\$\d[\d,.]*/);
+    if (dollarMatch) return `THE ${dollarMatch[0]} TRICK`;
+    const yearMatch = `${clean} ${script?.hook?.text || ''}`.match(/\b(1[6-9]\d{2}|20[0-2]\d)\b/);
+    if (yearMatch) return `${yearMatch[1]} SECRET`;
+    const stopWords = new Set(['the', 'a', 'an', 'of', 'to', 'in', 'for', 'and', 'did', 'how', 'why', 'what', 'became', 'become', 'world', 'worlds', 'most', 'simple']);
+    const keywords = clean.split(' ').filter(w => w.length > 3 && !stopWords.has(w.toLowerCase()));
+    if (keywords.length >= 2) return `${keywords[0]} ${keywords[1]}`.toUpperCase().slice(0, 18);
+    if (keywords.length === 1) return `INSIDE ${keywords[0].toUpperCase()}`.slice(0, 18);
+    return 'TRUE STORY';
   }
 
   generateSecondaryText(script, isBunnyTales = false) {
     if (isBunnyTales) {
-      const intrigueTags = ['ANCIENT SECRET', 'DEFIED PHYSICS', 'HOW THEY BUILT IT', '2,000 YEARS AGO', 'TRUE GENIUS'];
-      return intrigueTags[Math.floor(Math.random() * intrigueTags.length)];
+      const title = String(script?.title || '');
+      const hook = String(script?.hook?.text || '');
+      if (/bottle|soda|cola|drink|tonic/i.test(`${title} ${hook}`)) return 'FROM TONIC TO EMPIRE';
+      const year = `${title} ${hook}`.match(/\b(1[6-9]\d{2}|20[0-2]\d)\b/);
+      if (year) return `DOCUMENTED: ${year[1]}`;
+      return 'THE UNTOLD HISTORY';
     }
 
     if (script.metadata && script.metadata.strategy) {
@@ -276,63 +272,92 @@ class ThumbnailDesignerAgent {
   async addTextOverlay(imagePath, concept, suffix = '') {
     const marker = suffix ? `_${suffix}` : '';
     const outputPath = path.join(__dirname, '..', 'uploads', 'thumbnails', `thumbnail_final${marker}_${Date.now()}.png`);
-    
-    // Create text overlay SVG with high-visibility stroke and pill badge for viral CTR
-    const primaryTextColor = concept.colors.secondary === 'gold' ? '#FFE81F' : '#FFFFFF';
-    const secondaryTextColor = '#FFFFFF';
+
+    const primaryRaw = String(concept.primaryText || 'TRUE STORY').trim().slice(0, 22);
+    const words = primaryRaw.split(/\s+/).filter(Boolean);
+    let line1 = primaryRaw;
+    let line2 = '';
+    if (words.length >= 2) {
+      const splitAt = Math.ceil(words.length / 2);
+      line1 = words.slice(0, splitAt).join(' ');
+      line2 = words.slice(splitAt).join(' ');
+    }
+    const maxLineLen = Math.max(line1.length, line2.length);
+    const primaryFontSize = line2
+      ? (maxLineLen > 9 ? 76 : maxLineLen > 6 ? 90 : 104)
+      : (maxLineLen > 12 ? 70 : maxLineLen > 8 ? 84 : 98);
+    const secondaryText = String(concept.secondaryText || 'UNTOLD HISTORY').slice(0, 26);
+    const badgeW = Math.min(460, Math.max(260, secondaryText.length * 19 + 48));
+    const esc = v => String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
     const textSvg = `
       <svg width="1280" height="720">
+        <defs>
+          <linearGradient id="leftScrim" x1="0%" y1="0%" x2="65%" y2="0%">
+            <stop offset="0%" style="stop-color:#050811;stop-opacity:0.86" />
+            <stop offset="60%" style="stop-color:#050811;stop-opacity:0.42" />
+            <stop offset="100%" style="stop-color:#050811;stop-opacity:0" />
+          </linearGradient>
+          <filter id="dropShadow" x="-20%" y="-20%" width="140%" height="140%">
+            <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.9" />
+          </filter>
+        </defs>
         <style>
-          .primary { 
-            fill: ${primaryTextColor}; 
-            font-size: 104px; 
-            font-weight: 900; 
+          .primary {
+            fill: #FFE14D;
+            font-size: ${primaryFontSize}px;
+            font-weight: 900;
             font-family: 'DejaVu Sans', Impact, 'Arial Black', sans-serif;
-            text-anchor: middle;
-            stroke: #000000;
+            text-anchor: start;
+            stroke: #080A0F;
             stroke-width: 14px;
             paint-order: stroke fill;
           }
-          .secondary { 
-            fill: ${secondaryTextColor}; 
-            font-size: 52px; 
-            font-weight: 800; 
+          .primaryWhite {
+            fill: #FFFFFF;
+            font-size: ${primaryFontSize}px;
+            font-weight: 900;
+            font-family: 'DejaVu Sans', Impact, 'Arial Black', sans-serif;
+            text-anchor: start;
+            stroke: #080A0F;
+            stroke-width: 14px;
+            paint-order: stroke fill;
+          }
+          .secondary {
+            fill: #FFFFFF;
+            font-size: 28px;
+            font-weight: 800;
             font-family: 'DejaVu Sans', Impact, 'Arial Black', sans-serif;
             text-anchor: middle;
-            stroke: #000000;
-            stroke-width: 10px;
-            paint-order: stroke fill;
-            letter-spacing: 2px;
+            letter-spacing: 1.5px;
           }
           .badge {
-            fill: #E63946;
-            rx: 16px;
-            ry: 16px;
-            stroke: #FFFFFF;
-            stroke-width: 4px;
+            fill: #D91B22;
+            rx: 12px;
+            ry: 12px;
+            stroke: rgba(255,255,255,0.88);
+            stroke-width: 3px;
           }
         </style>
-        
-        <!-- Secondary text badge pill -->
-        <rect x="360" y="160" width="560" height="76" class="badge" />
-        <text x="640" y="218" class="secondary">${concept.secondaryText}</text>
-        
-        <!-- Primary impactful text -->
-        <text x="640" y="340" class="primary">${concept.primaryText}</text>
+        <rect x="0" y="0" width="840" height="720" fill="url(#leftScrim)" />
+        <rect x="64" y="136" width="${badgeW}" height="54" class="badge" filter="url(#dropShadow)" />
+        <text x="${64 + badgeW / 2}" y="173" class="secondary">${esc(secondaryText)}</text>
+        <text x="64" y="300" class="primaryWhite" filter="url(#dropShadow)">${esc(line1)}</text>
+        ${line2 ? `<text x="64" y="${300 + Math.round(primaryFontSize * 1.12)}" class="primary" filter="url(#dropShadow)">${esc(line2)}</text>` : ''}
       </svg>
     `;
-    
+
     const textOverlay = await sharp(Buffer.from(textSvg)).png().toBuffer();
-    
+
     await sharp(imagePath)
+      .resize(1280, 720, { fit: 'cover', position: 'centre' })
       .composite([{
         input: textOverlay,
         top: 0,
         left: 0
       }])
       .toFile(outputPath);
-    
+
     return outputPath;
   }
 

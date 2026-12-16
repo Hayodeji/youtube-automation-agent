@@ -5,7 +5,7 @@ const path = require('path');
 const axios = require('axios');
 const sharp = require('sharp');
 const { Logger } = require('./logger');
-const { runFFmpeg, getMediaDuration, checkFFmpeg, ffmpegInstallHint } = require('./ffmpeg');
+const { runFFmpeg, getMediaDuration, checkFFmpeg, ffmpegInstallHint, sanitizeTtsPcmBuffer } = require('./ffmpeg');
 const { MediaGenerationService } = require('./media-generation-service');
 
 const OPENAI_IMAGE_MODEL = 'gpt-image-2';
@@ -69,6 +69,7 @@ class AIVideoGenerator {
     this.getMediaDuration = options.getMediaDuration || getMediaDuration;
     this.lastVideoResult = null;
     this.lastNarrationResult = null;
+    this.lastCloudflareImageAt = 0;
     
     // Initialize AI services with graceful fallback
     const openaiKey = resolvedCredentials.openai?.apiKey || process.env.OPENAI_API_KEY;
@@ -104,6 +105,10 @@ class AIVideoGenerator {
     this.elevenLabsApiKey = resolvedCredentials.elevenLabs?.apiKey || process.env.ELEVENLABS_API_KEY;
     this.elevenLabsVoiceId = resolvedCredentials.elevenLabs?.voiceId || process.env.ELEVENLABS_VOICE_ID;
     this.elevenLabsModel = process.env.ELEVENLABS_TTS_MODEL || 'eleven_v3';
+    this.cloudflareAccountId = resolvedCredentials.cloudflare?.accountId || process.env.CLOUDFLARE_ACCOUNT_ID;
+    this.cloudflareApiToken = resolvedCredentials.cloudflare?.apiToken || process.env.CLOUDFLARE_API_TOKEN;
+    this.cloudflareImageModel = process.env.CLOUDFLARE_IMAGE_MODEL || '@cf/black-forest-labs/flux-1-schnell';
+    this.lastGeminiTtsAt = 0;
     
     // Azure Speech configuration
     this.azureSpeechKey = resolvedCredentials.azure?.speechKey || process.env.AZURE_SPEECH_KEY;
@@ -119,21 +124,78 @@ class AIVideoGenerator {
     let provider = 'simulation';
     let model = null;
 
+    const preferred = String(process.env.TTS_PROVIDER || '').trim().toLowerCase();
+    const candidates = [];
+    if (this.elevenLabsApiKey && this.elevenLabsVoiceId) {
+      candidates.push({
+        provider: 'elevenlabs',
+        model: this.elevenLabsModel,
+        run: () => this.generateElevenLabsTTS(text, outputPath)
+      });
+    }
+    if (this.openai) {
+      candidates.push({
+        provider: 'openai',
+        model: 'gpt-4o-mini-tts',
+        run: () => this.generateOpenAITTS(text, outputPath)
+      });
+    }
+    if (this.gemini) {
+      candidates.push({
+        provider: 'gemini',
+        model: process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts',
+        run: () => this.generateGeminiTTS(text, outputPath)
+      });
+    }
+    if (process.env.ENABLE_EDGE_TTS !== 'false') {
+      candidates.push({
+        provider: 'edge-tts',
+        model: process.env.EDGE_TTS_VOICE || 'en-US-ChristopherNeural',
+        run: async () => {
+          const { AudioMasterService } = require('./audio-master-service');
+          const svc = new AudioMasterService({ logger: this.logger });
+          await svc.synthesizeEdgeTts({
+            text,
+            outAudioPath: outputPath,
+            voice: process.env.EDGE_TTS_VOICE || 'en-US-ChristopherNeural'
+          });
+          return outputPath;
+        }
+      });
+    }
+    if (preferred) {
+      candidates.sort((a, b) => (a.provider === preferred ? -1 : b.provider === preferred ? 1 : 0));
+    }
+
     try {
-      let generatedPath;
-      if (this.elevenLabsApiKey && this.elevenLabsVoiceId) {
-        provider = 'elevenlabs';
-        model = this.elevenLabsModel;
-        generatedPath = await this.generateElevenLabsTTS(text, outputPath);
-      } else if (this.openai) {
-        provider = 'openai';
-        model = 'gpt-4o-mini-tts';
-        generatedPath = await this.generateOpenAITTS(text, outputPath);
-      } else if (this.gemini) {
-        provider = 'gemini';
-        model = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
-        generatedPath = await this.generateGeminiTTS(text, outputPath);
-      } else {
+      let generatedPath = null;
+      const errors = [];
+
+      for (const candidate of candidates) {
+        try {
+          provider = candidate.provider;
+          model = candidate.model;
+          const result = await candidate.run();
+          if (typeof result === 'object' && result?.path) {
+            generatedPath = result.path;
+            model = result.model || model;
+          } else {
+            generatedPath = result;
+          }
+          break;
+        } catch (err) {
+          const msg = err?.message || String(err);
+          errors.push(`${candidate.provider}: ${msg}`);
+          this.logger.warn(`TTS provider ${candidate.provider} failed (${msg}); trying next fallback...`);
+        }
+      }
+
+      if (!generatedPath) {
+        if (candidates.length && errors.length) {
+          throw new Error(errors.join(' | '));
+        }
+        provider = 'simulation';
+        model = null;
         generatedPath = await this.simulateTTSGeneration(text, outputPath);
       }
 
@@ -214,51 +276,84 @@ class AIVideoGenerator {
   }
 
   async generateGeminiTTS(text, outputPath) {
-    const model = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
-    const voiceName = process.env.GEMINI_TTS_VOICE || 'Kore';
-
-    const response = await this.gemini.models.generateContent({
-      model,
-      contents: [{ parts: [{ text }] }],
-      config: {
-        responseModalities: ['AUDIO'],
-        speechConfig: {
-          voiceConfig: {
-            prebuiltVoiceConfig: { voiceName }
-          }
-        }
-      }
-    });
-
-    const audioData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (!audioData) {
-      throw new Error('Gemini TTS returned no audio data');
+    const models = [...new Set([
+      process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts',
+      'gemini-3.8-flash-lite-tts',
+      'gemini-2.5-flash-preview-tts',
+      'gemini-2.5-pro-preview-tts'
+    ])];
+    const voiceName = process.env.GEMINI_TTS_VOICE || 'Puck';
+    const minIntervalMs = Number(process.env.GEMINI_TTS_MIN_INTERVAL_MS ?? 21000);
+    const elapsed = Date.now() - this.lastGeminiTtsAt;
+    if (this.lastGeminiTtsAt > 0 && minIntervalMs > 0 && elapsed < minIntervalMs) {
+      await new Promise(resolve => setTimeout(resolve, minIntervalMs - elapsed));
     }
 
-    // Gemini returns raw PCM (24kHz, mono, 16-bit); encode to the requested container via FFmpeg
+    let audioData = null;
+    let usedModel = models[0];
+    let lastError = null;
+    for (const model of models) {
+      try {
+        this.lastGeminiTtsAt = Date.now();
+        const response = await this.gemini.models.generateContent({
+          model,
+          contents: [{ parts: [{ text }] }],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName }
+              }
+            }
+          }
+        });
+        audioData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (audioData) {
+          usedModel = model;
+          break;
+        }
+      } catch (err) {
+        lastError = err;
+        this.logger.warn(`Gemini TTS model ${model} failed: ${err?.message?.slice(0, 120)}`);
+      }
+    }
+
+    if (!audioData) {
+      throw new Error(lastError?.message || 'Gemini TTS returned no audio data');
+    }
+
+    // Gemini returns raw PCM (24kHz, mono, 16-bit); sanitize boundary bursts/clicks then encode via FFmpeg
     const pcmPath = outputPath + '.pcm';
-    await fs.writeFile(pcmPath, Buffer.from(audioData, 'base64'));
+    await fs.mkdir(path.dirname(outputPath), { recursive: true });
+    const rawPcm = Buffer.from(audioData, 'base64');
+    const cleanPcm = sanitizeTtsPcmBuffer(rawPcm, 24000);
+    await fs.writeFile(pcmPath, cleanPcm);
     await runFFmpeg(['-y', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', pcmPath, outputPath]);
     await fs.unlink(pcmPath).catch(() => {});
 
-    this.logger.info('Gemini TTS generation complete');
+    this.logger.info(`Gemini TTS generation complete (${usedModel}, ${voiceName})`);
     return outputPath;
   }
 
-  async generateVisualAssets(prompt, style = "ethereal", count = 1) {
+  hasCloudflareImage() {
+    return Boolean(this.cloudflareAccountId && this.cloudflareApiToken);
+  }
+
+  async generateVisualAssets(prompt, style = "ethereal", count = 1, options = {}) {
     this.logger.info(`Generating ${count} visual assets with style: ${style}`);
 
     try {
-      if (!this.openai && !this.gemini) {
+      if (!this.openai && !this.gemini && !this.hasCloudflareImage()) {
         return await this.simulateVisualAssets(prompt, style, count);
       }
 
-      const enhancedPrompt = this.enhanceVisualPrompt(prompt, style);
+      const aspectRatio = options.aspectRatio === '9:16' ? '9:16' : '16:9';
+      const enhancedPrompt = this.enhanceVisualPrompt(prompt, style, aspectRatio, options.rawPrompt === true);
       const localPaths = [];
 
       for (let i = 0; i < count; i++) {
         const imagePath = path.join(__dirname, '..', 'data', 'assets', `visual_${Date.now()}_${i}.png`);
-        await this.generateImage(enhancedPrompt, imagePath);
+        await this.generateImage(enhancedPrompt, imagePath, { aspectRatio });
         localPaths.push(imagePath);
       }
 
@@ -270,22 +365,30 @@ class AIVideoGenerator {
     }
   }
 
-  async generateImage(prompt, imagePath) {
+  async generateImage(prompt, imagePath, options = {}) {
     await fs.mkdir(path.dirname(imagePath), { recursive: true });
+    const aspectRatio = options.aspectRatio === '9:16' ? '9:16' : '16:9';
 
     const providers = [];
     if (this.openai) {
-      providers.push({ name: 'OpenAI', model: OPENAI_IMAGE_MODEL, run: () => this.generateOpenAIImage(prompt, imagePath) });
+      providers.push({ name: 'OpenAI', model: OPENAI_IMAGE_MODEL, run: () => this.generateOpenAIImage(prompt, imagePath, { aspectRatio }) });
     }
     if (this.gemini) {
-      providers.push({ name: 'Gemini', model: this.geminiImageModel(), run: () => this.generateGeminiImage(prompt, imagePath) });
+      providers.push({ name: 'Gemini', model: this.geminiImageModel(), run: () => this.generateGeminiImage(prompt, imagePath, { aspectRatio }) });
+    }
+    if (this.hasCloudflareImage()) {
+      providers.push({ name: 'Cloudflare', model: this.cloudflareImageModel, run: () => this.generateCloudflareImage(prompt, imagePath, { aspectRatio }) });
+    }
+    const preferred = String(process.env.IMAGE_PROVIDER || '').trim().toLowerCase();
+    if (preferred) {
+      providers.sort((a, b) => (a.name.toLowerCase() === preferred ? -1 : b.name.toLowerCase() === preferred ? 1 : 0));
     }
     if (!providers.length) {
       throw new Error('No image generation provider configured');
     }
 
-    // Try every configured provider before giving up, so a broken OpenAI key
-    // does not hide a working Gemini key (or the reverse).
+    // Try every configured provider before giving up, so a broken OpenAI/Gemini key
+    // does not hide a working Cloudflare or fallback key.
     const failures = [];
     for (const [index, provider] of providers.entries()) {
       try {
@@ -308,12 +411,13 @@ class AIVideoGenerator {
     return process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-image';
   }
 
-  async generateOpenAIImage(prompt, imagePath) {
+  async generateOpenAIImage(prompt, imagePath, options = {}) {
+    const size = options.aspectRatio === '9:16' ? '1024x1536' : '1536x1024';
     const response = await this.openai.images.generate({
       model: OPENAI_IMAGE_MODEL,
       prompt: prompt,
       n: 1,
-      size: "1536x1024",
+      size,
       quality: "high",
     });
 
@@ -327,8 +431,87 @@ class AIVideoGenerator {
     return imagePath;
   }
 
-  async generateGeminiImage(prompt, imagePath) {
+  async generateCloudflareImage(prompt, imagePath, options = {}) {
+    const isVertical = options.aspectRatio === '9:16';
+    const targetWidth = isVertical ? 1080 : 1920;
+    const targetHeight = isVertical ? 1920 : 1080;
+    const url = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(this.cloudflareAccountId)}/ai/run/${this.cloudflareImageModel}`;
+
+    const body = this.cloudflareImageModel.includes('flux-1-schnell')
+      ? { prompt, steps: 6 }
+      : { prompt, num_steps: 6, width: isVertical ? 768 : 1344, height: isVertical ? 1344 : 768 };
+
+    const minCfGapMs = Number(process.env.CLOUDFLARE_IMAGE_MIN_INTERVAL_MS ?? 900);
+    const cfElapsed = Date.now() - (this.lastCloudflareImageAt || 0);
+    if (this.lastCloudflareImageAt > 0 && minCfGapMs > 0 && cfElapsed < minCfGapMs) {
+      await new Promise(resolve => setTimeout(resolve, minCfGapMs - cfElapsed));
+    }
+
+    let response;
+    const backoffMs = [4000, 9000, 16000];
+    for (let cfAttempt = 0; cfAttempt <= backoffMs.length; cfAttempt++) {
+      try {
+        this.lastCloudflareImageAt = Date.now();
+        response = await axios.post(
+          url,
+          body,
+          {
+            headers: {
+              Authorization: `Bearer ${this.cloudflareApiToken}`,
+              'Content-Type': 'application/json'
+            },
+            responseType: 'arraybuffer',
+            timeout: 60000
+          }
+        );
+        break;
+      } catch (cfErr) {
+        const status = cfErr?.response?.status;
+        if (cfAttempt < backoffMs.length && status === 429) {
+          const waitMs = backoffMs[cfAttempt];
+          this.logger.warn(`Cloudflare image rate-limited (429); retrying in ${Math.round(waitMs / 1000)}s (attempt ${cfAttempt + 1}/${backoffMs.length})...`);
+          await new Promise(resolve => setTimeout(resolve, waitMs));
+          continue;
+        }
+        throw cfErr;
+      }
+    }
+
+    const contentType = String(response.headers?.['content-type'] || '').toLowerCase();
+    let imageBuffer;
+    if (contentType.includes('application/json')) {
+      const payload = JSON.parse(Buffer.from(response.data).toString('utf8'));
+      if (payload?.success === false) {
+        const msg = (payload.errors || []).map(e => e.message).filter(Boolean).join('; ') || 'Cloudflare Workers AI request failed';
+        throw new Error(msg);
+      }
+      const b64 = payload?.result?.image;
+      if (!b64) throw new Error('Cloudflare Workers AI returned no image payload');
+      imageBuffer = Buffer.from(b64, 'base64');
+    } else {
+      imageBuffer = Buffer.from(response.data);
+    }
+
+    const metadata = await sharp(imageBuffer, { failOn: 'error' }).metadata();
+    if (!metadata.width || !metadata.height) {
+      throw new Error('Cloudflare Workers AI returned an invalid image asset');
+    }
+
+    const extension = path.extname(imagePath).toLowerCase();
+    const pipeline = sharp(imageBuffer, { failOn: 'error' }).resize(targetWidth, targetHeight, { fit: 'cover' });
+    if (extension === '.jpg' || extension === '.jpeg') {
+      await pipeline.jpeg({ quality: 92 }).toFile(imagePath);
+    } else if (extension === '.webp') {
+      await pipeline.webp({ quality: 92 }).toFile(imagePath);
+    } else {
+      await pipeline.png().toFile(imagePath);
+    }
+    return imagePath;
+  }
+
+  async generateGeminiImage(prompt, imagePath, options = {}) {
     const model = this.geminiImageModel();
+    const aspectRatio = options.aspectRatio === '9:16' ? '9:16' : '16:9';
 
     const response = await this.gemini.models.generateContent({
       model,
@@ -336,7 +519,7 @@ class AIVideoGenerator {
       config: {
         responseModalities: ['IMAGE'],
         imageConfig: {
-          aspectRatio: '16:9',
+          aspectRatio,
           imageSize: '1K'
         }
       }
@@ -370,7 +553,7 @@ class AIVideoGenerator {
     return imagePath;
   }
 
-  enhanceVisualPrompt(prompt, style) {
+  enhanceVisualPrompt(prompt, style, aspectRatio = '16:9', rawPrompt = false) {
     const styleEnhancements = {
       ethereal: "ethereal, dreamy, mystical, soft lighting, floating particles, cosmic background",
       modern: "modern, clean, minimalist, professional, sleek design, contemporary",
@@ -379,9 +562,18 @@ class AIVideoGenerator {
       abstract: "abstract art, geometric shapes, gradient colors, artistic composition"
     };
 
+    const framing = aspectRatio === '9:16'
+      ? '9:16 vertical portrait framing, clear centerpiece hero subject geometry, clean composition without random gibberish letters, dense small-print documents, fake news tickers, or watermarks'
+      : '16:9 aspect ratio, clear centerpiece hero subject geometry, clean composition without random gibberish letters, dense small-print documents, fake news tickers, or watermarks';
+    const bunnyCanon = /\bbunny\b/i.test(prompt)
+      ? ', consistent recurring Bunny Explorer mascot (warm sandy-brown fur, soft cream belly, tall upright ears, expressive amber-brown eyes, olive knit explorer jacket with brass button)'
+      : '';
+    if (rawPrompt) {
+      return `${prompt}${bunnyCanon}, rich detailed 3D Pixar-style cinematic scene, ${framing}`;
+    }
     const normalizedStyle = String(style || '').trim().toLowerCase();
     const enhancement = styleEnhancements[normalizedStyle] || String(style || '').trim() || styleEnhancements.ethereal;
-    return `${prompt}, ${enhancement}, high quality, 16:9 aspect ratio, digital art`;
+    return `${prompt}${bunnyCanon}, ${enhancement}, high quality, ${framing}, digital art`;
   }
 
   async downloadImage(url, outputPath) {
@@ -554,8 +746,27 @@ class AIVideoGenerator {
       throw new Error(ffmpegInstallHint());
     }
 
-    const { chromium } = require('playwright');
-    const browser = await chromium.launch();
+    const { launchLocalChromium } = require('./readcheck-qa');
+    let browser;
+    try {
+      browser = await launchLocalChromium();
+    } catch (pwError) {
+      const localImages = await this.filterLocalImageAssets(visualAssets);
+      if (localImages.length > 0) {
+        this.logger.warn(`Playwright Chromium unavailable (${pwError.message}); rendering direct FFmpeg timeline from ${localImages.length} image(s)...`);
+        const duration = await this.resolveSlideshowDuration(script, audioPath);
+        const perImage = Math.max(2, duration / localImages.length);
+        const visualPath = outputPath.replace('.mp4', '_visual.mp4');
+        await this.renderMediaTimeline(
+          localImages.map(imgPath => ({ type: 'image', path: imgPath, duration: perImage })),
+          visualPath
+        );
+        await this.addAudioToVideo(visualPath, audioPath, outputPath);
+        await fs.unlink(visualPath).catch(() => {});
+        return outputPath;
+      }
+      throw pwError;
+    }
     const slidesDir = path.join(path.dirname(outputPath), 'slides');
 
     try {
@@ -998,14 +1209,14 @@ class AIVideoGenerator {
     this.logger.info('Generating custom thumbnail...');
 
     try {
-      if (!this.openai && !this.gemini) {
+      if (!this.openai && !this.gemini && !this.hasCloudflareImage()) {
         return await this.simulateThumbnailGeneration(script, style);
       }
 
-      const prompt = `YouTube thumbnail for "${script.title}", ${style} style, eye-catching, high contrast text, professional design, clickable, engaging`;
+      const prompt = `High-CTR YouTube documentary thumbnail backdrop for "${script.title}", ${style} style, expressive 3D Pixar-style sandy-brown Bunny Explorer mascot in olive jacket looking amazed on the right third beside the iconic physical subject, dramatic chiaroscuro rim lighting, dark clean negative space on the left third, ZERO text, ZERO logos, ZERO watermarks`;
       const thumbnailPath = path.join(__dirname, '..', 'uploads', 'thumbnails', `thumbnail_${Date.now()}.png`);
 
-      await this.generateImage(prompt, thumbnailPath);
+      await this.generateImage(prompt, thumbnailPath, { aspectRatio: '16:9' });
       const metadata = await sharp(thumbnailPath).metadata();
 
       return {

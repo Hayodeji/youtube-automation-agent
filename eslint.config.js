@@ -4,6 +4,7 @@ module.exports = [
   {
     ignores: [
       'node_modules/**',
+      '.venv-media/**',
       'coverage/**',
       'logs/**',
       'temp/**',
@@ -14,7 +15,10 @@ module.exports = [
       'data/captions/**',
       'data/scripts/**',
       'data/videos/**',
-      'data/thumbnails/**'
+      'data/thumbnails/**',
+      'data/whisper/**',
+      'data/shorts/**',
+      'remotion/**'
     ]
   },
   js.configs.recommended,

@@ -4,6 +4,9 @@ const path = require('path');
 const sharp = require('sharp');
 const { getMediaDuration, runFFmpeg } = require('./ffmpeg');
 const { ProvenanceService } = require('./provenance-service');
+const { CaptionAlignmentService } = require('./caption-alignment-service');
+const { RemotionRendererService } = require('./remotion-renderer');
+const { VisualGroundingService } = require('./visual-grounding-service');
 
 const VIDEO_EXTENSIONS = new Set(['.mp4']);
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
@@ -16,13 +19,54 @@ function textFromSection(section = {}) {
   return '';
 }
 
+function extractBlockBeats(block = {}, fallbackTexts = [], fallbackPrompts = []) {
+  if (Array.isArray(block.beats) && block.beats.length) {
+    const texts = [];
+    const prompts = [];
+    const beatSpecs = [];
+    for (const item of block.beats.slice(0, 6)) {
+      const t = String(item?.text || '').trim();
+      const p = String(item?.visualPrompt || '').trim();
+      if (t || p) {
+        texts.push(t);
+        prompts.push(p || fallbackPrompts[0] || '');
+        beatSpecs.push({
+          text: t,
+          visualPrompt: p || fallbackPrompts[0] || '',
+          visualMode: item?.visualMode || null,
+          sfx: item?.sfx || null,
+          camera: item?.camera || null,
+          motionSpec: item?.motionSpec || null
+        });
+      }
+    }
+    if (prompts.length) return { beatTexts: texts, beatPrompts: prompts, beatSpecs };
+  }
+  const cleanPrompts = fallbackPrompts.map(p => String(p || '').trim()).filter(Boolean).slice(0, 6);
+  const cleanTexts = fallbackTexts.map(t => String(t || '').trim()).filter(Boolean);
+  return { beatTexts: cleanTexts, beatPrompts: cleanPrompts, beatSpecs: [] };
+}
+
 function scriptScenes(script = {}) {
+  const isShort = script.aspectRatio === '9:16' || script.metadata?.strategy?.requestedLengthKey === 'short';
   const scenes = [];
   if (script.hook?.text || script.title) {
+    const hookText = script.hook?.text || script.title;
+    const rawHookPrompts = Array.isArray(script.hook?.visualBeats)
+      ? script.hook.visualBeats
+      : (script.hook?.visualPrompt ? [script.hook.visualPrompt] : []);
+    const { beatTexts, beatPrompts, beatSpecs } = extractBlockBeats(script.hook, [hookText], rawHookPrompts);
     scenes.push({
       label: 'Hook',
-      scriptText: script.hook?.text || script.title,
-      prompt: `${script.hook?.text || script.title}. Cinematic opening shot, clear subject, intentional camera movement, no captions or on-screen text.`
+      scriptText: hookText,
+      prompt: script.hook?.visualPrompt || beatPrompts[0] || `${hookText}. Cinematic opening shot, clear subject, intentional camera movement, no captions or on-screen text.`,
+      secondaryPrompt: beatPrompts[1] || null,
+      beatPrompts,
+      beatTexts,
+      beatSpecs,
+      sfx: beatSpecs[0]?.sfx || 'stamp',
+      beatSfx: beatSpecs.map(b => b.sfx).filter(Boolean),
+      hasCustomPrompt: Boolean(script.hook?.visualPrompt || beatPrompts.length)
     });
   }
   if (script.introduction) {
@@ -32,36 +76,73 @@ function scriptScenes(script = {}) {
       script.introduction.valueProposition,
       script.introduction.credibility
     ].filter(Boolean).join(' ');
+    const { beatTexts, beatPrompts, beatSpecs } = extractBlockBeats(
+      script.introduction,
+      [script.introduction.greeting, script.introduction.topicIntro, script.introduction.valueProposition, script.introduction.credibility],
+      script.introduction.visualPrompt ? [script.introduction.visualPrompt] : []
+    );
     if (scriptText) scenes.push({
       label: 'Introduction', scriptText,
-      prompt: `${scriptText}. Establishing visual, clear subject, coherent lighting, no captions or on-screen text.`
+      prompt: script.introduction.visualPrompt || beatPrompts[0] || `${scriptText}. Wide establishing diorama, clear subject, coherent lighting, no captions or on-screen text.`,
+      beatPrompts,
+      beatTexts,
+      beatSpecs,
+      sfx: beatSpecs[0]?.sfx || 'whoosh',
+      beatSfx: beatSpecs.map(b => b.sfx).filter(Boolean),
+      hasCustomPrompt: Boolean(script.introduction.visualPrompt || beatPrompts.length)
     });
   }
   for (const [index, section] of (script.mainContent?.sections || []).entries()) {
     const scriptText = textFromSection(section);
+    const fallbackPrompts = Array.isArray(section.visualBeats)
+      ? section.visualBeats
+      : [section.visualPrompt, section.secondaryVisualPrompt];
+    const fallbackTexts = Array.isArray(section.content) ? section.content : [scriptText];
+    const { beatTexts, beatPrompts, beatSpecs } = extractBlockBeats(section, fallbackTexts, fallbackPrompts);
     scenes.push({
       label: section.title || `Scene ${index + 1}`,
       scriptText,
-      prompt: `${section.title || ''}. ${scriptText}`.trim() + '. Cinematic explanatory B-roll, natural motion, coherent lighting, no captions or on-screen text.'
+      callouts: Array.isArray(section.callouts) ? section.callouts : [],
+      prompt: section.visualPrompt || beatPrompts[0] || `${section.title || ''}. ${scriptText}`.trim() + '. Cinematic explanatory B-roll, natural motion, coherent lighting, no captions or on-screen text.',
+      secondaryPrompt: section.secondaryVisualPrompt ? String(section.secondaryVisualPrompt).trim() : (beatPrompts[1] || null),
+      beatPrompts,
+      beatTexts,
+      beatSpecs,
+      sfx: beatSpecs[0]?.sfx || null,
+      beatSfx: beatSpecs.map(b => b.sfx).filter(Boolean),
+      hasCustomPrompt: Boolean(section.visualPrompt || beatPrompts.length)
     });
   }
   if (script.conclusion) {
     const scriptText = [...(script.conclusion.recap || []), script.conclusion.finalThought].filter(Boolean).join(' ');
+    const { beatTexts, beatPrompts, beatSpecs } = extractBlockBeats(
+      script.conclusion,
+      [...(script.conclusion.recap || []), script.conclusion.finalThought],
+      script.conclusion.visualPrompt ? [script.conclusion.visualPrompt] : []
+    );
     if (scriptText) scenes.push({
       label: 'Conclusion', scriptText,
-      prompt: `${scriptText}. Memorable cinematic closing shot, no captions or on-screen text.`
+      prompt: script.conclusion.visualPrompt || beatPrompts[0] || `${scriptText}. Wide cinematic closing diorama, no captions or on-screen text.`,
+      beatPrompts,
+      beatTexts,
+      beatSpecs,
+      sfx: beatSpecs[0]?.sfx || 'chime',
+      beatSfx: beatSpecs.map(b => b.sfx).filter(Boolean),
+      hasCustomPrompt: Boolean(script.conclusion.visualPrompt || beatPrompts.length)
     });
   }
   if (script.callToAction) {
     const cta = script.callToAction;
-    const scriptText = [cta.subscribe, cta.like, cta.comment, cta.nextVideo]
-      .filter(value => typeof value === 'string').join(' ');
+    const scriptText = isShort
+      ? String(cta.subscribe || '').trim()
+      : [cta.subscribe, cta.like, cta.comment, cta.nextVideo].filter(value => typeof value === 'string').join(' ');
     if (scriptText) scenes.push({
       label: 'Call to action', scriptText,
-      prompt: `${scriptText}. Clean closing visual with open composition, no captions or on-screen text.`
+      prompt: cta.visualPrompt || `${scriptText}. Clean closing visual with open composition, no captions or on-screen text.`,
+      hasCustomPrompt: Boolean(cta.visualPrompt)
     });
   }
-  return scenes.length ? scenes : [{ label: script.title || 'Video', scriptText: script.fullScript || '', prompt: script.title || 'Video scene' }];
+  return scenes.length ? scenes : [{ label: script.title || 'Video', scriptText: script.fullScript || '', prompt: script.title || 'Video scene', hasCustomPrompt: false }];
 }
 
 function durationSeconds(value, fallback = 60) {
@@ -79,42 +160,61 @@ function buildInitialSceneManifest(production = {}, providerResult = {}) {
   const totalWords = wordCounts.reduce((sum, count) => sum + count, 0);
   const generated = providerResult.scenes || [];
   const visualAssets = (production.assets?.video?.visualAssets || []).filter(Boolean);
+  const secondaryAssets = Array.isArray(production.assets?.video?.secondaryAssets) ? production.assets.video.secondaryAssets : [];
+  const sceneBeatsByIndex = Array.isArray(production.assets?.video?.sceneBeats) ? production.assets.video.sceneBeats : [];
   const audio = production.assets?.audio || {};
+  const sceneAudioMeta = Array.isArray(production.assets?.sceneAudio) ? production.assets.sceneAudio : [];
+  const groundedCalloutsByIndex = Array.isArray(production.assets?.groundedCallouts) ? production.assets.groundedCallouts : [];
   const narrationStatus = audio.intentionalSilence === true
     ? 'intentional_silence'
     : audio.simulated || audio.status === 'unavailable' ? 'unavailable' : 'current';
 
   return blueprints.map((scene, position) => {
     const generatedScene = generated.find(item => String(item.label || '').toLowerCase() === scene.label.toLowerCase()) || generated[position];
-    const imagePath = visualAssets[position % Math.max(1, visualAssets.length)] || null;
+    const imagePath = visualAssets[position] || visualAssets[position % Math.max(1, visualAssets.length)] || null;
+    const secondaryAssetPath = secondaryAssets[position] || null;
+    const rawBeatGroup = Array.isArray(sceneBeatsByIndex[position]) ? sceneBeatsByIndex[position].filter(Boolean) : [];
     const assetPath = generatedScene?.path || imagePath;
-    const assetType = generatedScene?.path ? 'video' : imagePath ? 'image' : 'missing';
-    const provider = generatedScene?.provider || (assetType === 'image' ? 'image-provider' : providerResult.actualProvider || 'slideshow');
+    const beatAssetPaths = rawBeatGroup.length ? rawBeatGroup : [assetPath, secondaryAssetPath].filter(Boolean);
+    const assetType = assetPath && VIDEO_EXTENSIONS.has(path.extname(String(assetPath)).toLowerCase())
+      ? 'video'
+      : assetPath ? 'image' : 'missing';
+    const provider = generatedScene?.provider || (assetType === 'video' ? 'motion-code' : assetType === 'image' ? 'image-provider' : providerResult.actualProvider || 'slideshow');
+    const preSceneAudio = sceneAudioMeta[position] || null;
+    const sceneDuration = preSceneAudio?.duration
+      ? Math.max(2, Number(preSceneAudio.duration.toFixed(2)))
+      : Math.max(2, Number(((wordCounts[position] / totalWords) * totalDuration).toFixed(2)));
+    const callouts = Array.isArray(groundedCalloutsByIndex[position])
+      ? groundedCalloutsByIndex[position]
+      : (Array.isArray(scene.callouts) ? scene.callouts : []);
     return {
       id: `scene_${crypto.randomUUID()}`,
       position,
       ...scene,
-      duration: Math.max(2, Number(((wordCounts[position] / totalWords) * totalDuration).toFixed(2))),
+      duration: sceneDuration,
       assetType,
       assetOrigin: 'generated',
       assetPath,
-      audioPath: null,
-      narrationProvider: audio.provider || null,
-      narrationModel: audio.model || null,
+      secondaryAssetPath,
+      beatAssetPaths,
+      audioPath: preSceneAudio?.audioPath || null,
+      narrationProvider: preSceneAudio?.provider || audio.provider || null,
+      narrationModel: preSceneAudio?.model || audio.model || null,
       narrationTaskId: audio.externalTaskId || null,
       narrationError: audio.error || null,
-      narrationGeneratedAt: audio.generatedAt || null,
+      narrationGeneratedAt: preSceneAudio?.generatedAt || audio.generatedAt || null,
       narrationCost: audio.cost || {},
       provider,
       model: generatedScene?.model || providerResult.model || null,
       externalTaskId: generatedScene?.taskId || null,
       status: assetPath ? 'ready' : 'missing_asset',
-      narrationStatus,
+      narrationStatus: preSceneAudio?.audioPath ? 'current' : narrationStatus,
       revision: 1,
       locked: false,
       rightsConfirmed: true,
       provenanceSourceIds: [],
       containsSyntheticMedia: Boolean(generatedScene?.path && !['slideshow', 'simulation'].includes(provider)),
+      callouts,
       estimatedCost: generatedScene?.path ? { unit: 'generated_seconds', amount: generatedScene.duration || 0, pricing: 'provider-priced' } : {},
       actualCost: {}
     };
@@ -129,6 +229,9 @@ class SceneRepairService {
     this.logger = options.logger || { info() {}, warn() {}, error() {} };
     this.dataRoot = options.dataRoot || path.join(__dirname, '..', 'data');
     this.getMediaDuration = options.getMediaDuration || getMediaDuration;
+    this.captionAlignment = options.captionAlignment || new CaptionAlignmentService({ logger: this.logger });
+    this.remotionRenderer = options.remotionRenderer || new RemotionRendererService({ logger: this.logger });
+    this.visualGrounding = options.visualGrounding || new VisualGroundingService({}, { logger: this.logger });
   }
 
   async ensureManifest(bundle) {
@@ -142,8 +245,15 @@ class SceneRepairService {
     const scenes = buildInitialSceneManifest(production, providerResult);
     await this.initializeAudioSegments(production, scenes);
     const saved = await this.db.replaceProductionScenes(production.id, scenes);
-    production.assets.sceneManifest = { count: saved.length, version: 1, updatedAt: new Date().toISOString() };
-    return saved;
+    const secondaryAssets = Array.isArray(production.assets?.video?.secondaryAssets) ? production.assets.video.secondaryAssets : [];
+    const hydrated = saved.map((scene, pos) => ({
+      ...scene,
+      secondaryAssetPath: scenes[pos]?.secondaryAssetPath || secondaryAssets[pos] || null,
+      beatAssetPaths: scenes[pos]?.beatAssetPaths || [],
+      beatTexts: scenes[pos]?.beatTexts || []
+    }));
+    production.assets.sceneManifest = { count: hydrated.length, version: 1, updatedAt: new Date().toISOString() };
+    return hydrated;
   }
 
   async initializeAudioSegments(production, scenes) {
@@ -160,6 +270,12 @@ class SceneRepairService {
     await fs.mkdir(directory, { recursive: true });
     let start = 0;
     for (const scene of scenes) {
+      if (scene.audioPath && await this.pathExists(scene.audioPath)) {
+        scene.narrationStatus = 'current';
+        scene.narrationError = null;
+        start += Number(scene.duration);
+        continue;
+      }
       const output = path.join(directory, `${String(scene.position).padStart(3, '0')}_r1.mp3`);
       try {
         await runFFmpeg(['-y', '-ss', start.toFixed(2), '-t', Number(scene.duration).toFixed(2), '-i', audioPath, '-vn', '-c:a', 'libmp3lame', output]);
@@ -209,15 +325,29 @@ class SceneRepairService {
     const label = input.label === undefined ? scene.label : this.text(input.label, 120, 'Scene label');
     const duration = input.duration === undefined ? scene.duration : Number(input.duration);
     if (!Number.isFinite(duration) || duration < 2 || duration > 600) throw this.error('Scene duration must be between 2 and 600 seconds', 400);
+    let callouts = scene.callouts || [];
+    if (input.callouts !== undefined) {
+      let parsedCallouts = input.callouts;
+      if (typeof parsedCallouts === 'string') {
+        try {
+          parsedCallouts = JSON.parse(parsedCallouts || '[]');
+        } catch (_err) {
+          throw this.error('HUD callouts must be valid JSON array', 400);
+        }
+      }
+      if (!Array.isArray(parsedCallouts)) throw this.error('HUD callouts must be an array', 400);
+      callouts = parsedCallouts.slice(0, 6).filter(item => item && typeof item.label === 'string' && item.label.trim());
+    }
+    const calloutsChanged = JSON.stringify(callouts) !== JSON.stringify(scene.callouts || []);
     const scriptChanged = scriptText !== scene.scriptText;
     const promptChanged = prompt !== scene.prompt;
     const durationChanged = duration !== scene.duration;
     const next = await this.db.updateProductionScene(productionId, sceneId, {
-      label, scriptText, prompt, duration, provenanceSourceIds,
+      label, scriptText, prompt, duration, provenanceSourceIds, callouts,
       locked: input.locked === undefined ? scene.locked : input.locked === true,
       narrationStatus: scriptChanged ? 'stale' : scene.narrationStatus,
-      status: promptChanged ? 'visual_stale' : scriptChanged || durationChanged ? 'needs_rebuild' : scene.status,
-      revision: scriptChanged || promptChanged || durationChanged ? scene.revision + 1 : scene.revision
+      status: promptChanged ? 'visual_stale' : scriptChanged || durationChanged || calloutsChanged ? 'needs_rebuild' : scene.status,
+      revision: scriptChanged || promptChanged || durationChanged || calloutsChanged ? scene.revision + 1 : scene.revision
     });
 
     if (scriptChanged && input.factualChange !== false) {
@@ -430,12 +560,24 @@ class SceneRepairService {
         };
       } else {
         const profile = await this.db.getChannelProfile?.() || {};
-        const assets = await this.videoGenerator.generateVisualAssets(scene.prompt, profile.visual_style || 'ethereal', 1);
+        const aspectRatio = bundle.assets?.finalVideo?.aspectRatio || bundle.assets?.video?.aspectRatio || bundle.script?.aspectRatio || '16:9';
+        const assets = await this.videoGenerator.generateVisualAssets(scene.prompt, profile.visual_style || 'ethereal', 1, { aspectRatio, rawPrompt: true });
         const assetPath = assets[0];
         if (!assetPath || !IMAGE_EXTENSIONS.has(path.extname(assetPath).toLowerCase()) || !await this.pathExists(assetPath)) {
           throw this.error('No real replacement image was generated; configure an image provider or upload an asset', 422, 'SCENE_ASSET_UNAVAILABLE');
         }
         visual = { assetType: 'image', assetOrigin: 'generated', assetPath, provider: 'image-provider', model: null, externalTaskId: null, containsSyntheticMedia: true };
+      }
+
+      if (scene.callouts?.length && visual.assetPath) {
+        const grounded = await this.visualGrounding.groundCallouts({
+          assetPath: visual.assetPath,
+          assetType: visual.assetType,
+          callouts: scene.callouts,
+          sceneLabel: scene.label,
+          scriptText: scene.scriptText
+        });
+        visual.callouts = grounded.callouts;
       }
 
       if (scene.narrationStatus === 'stale' || input.regenerateNarration === true) {
@@ -505,9 +647,22 @@ class SceneRepairService {
       throw this.error(error.message || 'Replacement asset is invalid', 422);
     }
 
+    let groundedCallouts = scene.callouts || [];
+    if (groundedCallouts.length) {
+      const grounded = await this.visualGrounding.groundCallouts({
+        assetPath: outputPath,
+        assetType,
+        callouts: groundedCallouts,
+        sceneLabel: scene.label,
+        scriptText: scene.scriptText
+      });
+      groundedCallouts = grounded.callouts;
+    }
+
     const next = await this.db.updateProductionScene(productionId, sceneId, {
       assetType, assetOrigin: 'uploaded', assetPath: outputPath, provider: 'operator-upload', model: null,
       externalTaskId: null, rightsConfirmed: true, containsSyntheticMedia: file.containsSyntheticMedia === true,
+      callouts: groundedCallouts,
       status: 'needs_rebuild', revision: scene.revision + 1,
       estimatedCost: {}, actualCost: { billed: false }
     });
@@ -557,19 +712,20 @@ class SceneRepairService {
     if (missing.length) throw this.error(`Cannot rebuild: ${missing.join('; ')}`, 409, 'SCENE_REBUILD_BLOCKED', { blockers: missing });
 
     const timestamp = Date.now();
+    const aspectRatio = options.aspectRatio
+      || bundle.assets?.finalVideo?.aspectRatio
+      || bundle.assets?.video?.aspectRatio
+      || bundle.script?.aspectRatio
+      || (bundle.strategy?.requestedLengthKey === 'short' ? '9:16' : '16:9');
     const visualPath = path.join(this.dataRoot, 'videos', `${productionId}_repair_${timestamp}_visual.mp4`);
     const finalPath = path.join(this.dataRoot, 'videos', `${productionId}_repair_${timestamp}.mp4`);
     const captionsPath = path.join(this.dataRoot, 'captions', `${productionId}_repair_${timestamp}.srt`);
     await fs.mkdir(path.dirname(finalPath), { recursive: true });
     await fs.mkdir(path.dirname(captionsPath), { recursive: true });
-    await this.videoGenerator.renderMediaTimeline(scenes.map(scene => ({
-      type: scene.assetType, path: scene.assetPath, duration: scene.duration
-    })), visualPath);
 
     const audioPath = await this.rebuildNarration(productionId, scenes, bundle.assets?.audio?.path, timestamp);
     const allIntentionalSilence = scenes.every(scene => scene.narrationStatus === 'intentional_silence');
-    await this.videoGenerator.addAudioToVideo(visualPath, audioPath, finalPath, { allowSilent: allIntentionalSilence });
-    await fs.unlink(visualPath).catch(() => {});
+
     if (options.captionsPath && await this.pathExists(options.captionsPath)) {
       const precisionSrt = await fs.readFile(options.captionsPath, 'utf8');
       await fs.writeFile(captionsPath, precisionSrt);
@@ -577,36 +733,77 @@ class SceneRepairService {
       await fs.writeFile(captionsPath, this.buildSRT(scenes, productionId));
     }
 
-    // Native burned-in subtitles support
     let outputVideoPath = finalPath;
     let subtitlesBurned = false;
-    const shouldBurnSubtitles = options.burnSubtitles !== false;
+    let compositorUsed = 'ffmpeg';
+    const shouldBurnSubtitles = options.burnSubtitles !== undefined
+      ? Boolean(options.burnSubtitles)
+      : (aspectRatio === '9:16' || process.env.BURN_SUBTITLES_LONGFORM !== 'false');
+    const useRemotion = options.compositor !== 'ffmpeg' && process.env.VIDEO_COMPOSITOR !== 'ffmpeg';
 
-    if (shouldBurnSubtitles) {
-      const burnedPath = path.join(this.dataRoot, 'videos', `${productionId}_repair_${timestamp}_burned.mp4`);
+    if (useRemotion) {
       try {
-        const escapedCaptions = captionsPath
-          .replaceAll('\\', '/')
-          .replace(':', '\\:')
-          .replaceAll("'", "\\'");
-        const subtitleFilter = `subtitles='${escapedCaptions}':force_style='FontName=DejaVu Sans,FontSize=22,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2.5,Shadow=1.5,Alignment=2,MarginV=55'`;
-        await runFFmpeg([
-          '-y',
-          '-i', finalPath,
-          '-vf', subtitleFilter,
-          '-c:v', 'libx264',
-          '-preset', 'fast',
-          '-crf', '22',
-          '-c:a', 'copy',
-          burnedPath
-        ]);
-        if (await this.pathExists(burnedPath)) {
-          outputVideoPath = burnedPath;
-          subtitlesBurned = true;
-          this.logger.info(`Burned subtitles permanently onto video: ${burnedPath}`);
+        const blueprints = scriptScenes(bundle.script || {});
+        const rebuildScenes = scenes.map((sc, idx) => ({
+          ...sc,
+          sfx: sc.sfx || blueprints[idx]?.sfx || null,
+          beatSfx: Array.isArray(sc.beatSfx) && sc.beatSfx.length ? sc.beatSfx : (blueprints[idx]?.beatSfx || []),
+          beatTexts: Array.isArray(sc.beatTexts) && sc.beatTexts.length
+            ? sc.beatTexts
+            : (blueprints[idx]?.beatTexts || [])
+        }));
+        await this.renderScenesWithRemotion({
+          productionId,
+          scenes: rebuildScenes,
+          audioPath: allIntentionalSilence ? null : audioPath,
+          outputPath: finalPath,
+          aspectRatio,
+          burnSubtitles: shouldBurnSubtitles,
+          secondaryAssets: bundle.assets?.video?.secondaryAssets || [],
+          sceneBeats: bundle.assets?.video?.sceneBeats || []
+        });
+        outputVideoPath = finalPath;
+        subtitlesBurned = shouldBurnSubtitles;
+        compositorUsed = 'remotion';
+        this.logger.info(`Rendered scene rebuild via Remotion (${aspectRatio}): ${finalPath}`);
+      } catch (remotionErr) {
+        this.logger.warn(`Remotion render failed; falling back to FFmpeg compositor: ${remotionErr.message}`);
+      }
+    }
+
+    if (compositorUsed !== 'remotion') {
+      await this.videoGenerator.renderMediaTimeline(scenes.map(scene => ({
+        type: scene.assetType, path: scene.assetPath, duration: scene.duration
+      })), visualPath);
+      await this.videoGenerator.addAudioToVideo(visualPath, audioPath, finalPath, { allowSilent: allIntentionalSilence });
+      await fs.unlink(visualPath).catch(() => {});
+
+      if (shouldBurnSubtitles) {
+        const burnedPath = path.join(this.dataRoot, 'videos', `${productionId}_repair_${timestamp}_burned.mp4`);
+        try {
+          const escapedCaptions = captionsPath
+            .replaceAll('\\', '/')
+            .replace(':', '\\:')
+            .replaceAll("'", "\\'");
+          const subtitleFilter = `subtitles='${escapedCaptions}':force_style='FontName=DejaVu Sans,FontSize=22,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2.5,Shadow=1.5,Alignment=2,MarginV=55'`;
+          await runFFmpeg([
+            '-y',
+            '-i', finalPath,
+            '-vf', subtitleFilter,
+            '-c:v', 'libx264',
+            '-preset', 'fast',
+            '-crf', '22',
+            '-c:a', 'copy',
+            burnedPath
+          ]);
+          if (await this.pathExists(burnedPath)) {
+            outputVideoPath = burnedPath;
+            subtitlesBurned = true;
+            this.logger.info(`Burned subtitles permanently onto video: ${burnedPath}`);
+          }
+        } catch (burnErr) {
+          this.logger.warn(`Failed to burn subtitles into video; falling back to clean video: ${burnErr.message}`);
         }
-      } catch (burnErr) {
-        this.logger.warn(`Failed to burn subtitles into video; falling back to clean video: ${burnErr.message}`);
       }
     }
 
@@ -632,8 +829,9 @@ class SceneRepairService {
       finalVideo: {
         ...(bundle.assets?.finalVideo || {}), path: outputVideoPath, previousPath, fileSize: stats.size,
         duration: scenes.reduce((sum, scene) => sum + scene.duration, 0), simulated: false,
-        subtitlesBurned,
-        provider: { actualProvider: 'scene-repair', model: 'mixed-assets', scenes: scenes.length }
+        subtitlesBurned, aspectRatio,
+        resolution: aspectRatio === '9:16' ? '1080x1920' : '1920x1080',
+        provider: { actualProvider: compositorUsed, model: compositorUsed === 'remotion' ? 'remotion-hud' : 'mixed-assets', scenes: scenes.length }
       },
       sceneManifest: { count: scenes.length, version: 1, updatedAt: new Date().toISOString() }
     };
@@ -654,6 +852,76 @@ class SceneRepairService {
     return { productionId, finalVideo: outputVideoPath, previousVideo: previousPath, captions: captionsPath, scenes: scenes.length, subtitlesBurned };
   }
 
+  async renderScenesWithRemotion({
+    productionId,
+    scenes = [],
+    audioPath = null,
+    outputPath,
+    aspectRatio = '16:9',
+    burnSubtitles = true,
+    secondaryAssets = [],
+    sceneBeats = []
+  }) {
+    const enrichedScenes = [];
+    for (let idx = 0; idx < scenes.length; idx++) {
+      const scene = scenes[idx];
+      const alignPath = path.join(this.dataRoot, 'audio', 'scenes', productionId, `scene_${idx}_alignment.json`);
+      const secondaryAssetPath = scene.secondaryAssetPath
+        || (Array.isArray(secondaryAssets) ? secondaryAssets[scene.position ?? idx] : null)
+        || null;
+      const beatsFromManifest = Array.isArray(scene.beatAssetPaths) && scene.beatAssetPaths.length
+        ? scene.beatAssetPaths
+        : (Array.isArray(sceneBeats) && Array.isArray(sceneBeats[scene.position ?? idx])
+            ? sceneBeats[scene.position ?? idx]
+            : []);
+      const beatAssetPaths = beatsFromManifest.length
+        ? beatsFromManifest
+        : [scene.assetPath, secondaryAssetPath].filter(Boolean);
+      const beatTexts = Array.isArray(scene.beatTexts) ? scene.beatTexts : [];
+      const needWordAlignment = burnSubtitles || (beatAssetPaths.length > 1 && beatTexts.length > 1);
+      const aligned = needWordAlignment
+        ? await this.captionAlignment.alignSceneWords({
+            audioPath: scene.audioPath,
+            scriptText: scene.scriptText,
+            duration: scene.duration,
+            alignmentJsonPath: alignPath
+          })
+        : { source: 'disabled', words: [] };
+      let beatTimings = null;
+      if (beatAssetPaths.length > 1 && beatTexts.length > 1 && typeof this.captionAlignment.alignBeatTimings === 'function') {
+        const slicedTexts = beatTexts.slice(0, beatAssetPaths.length);
+        const ranges = this.captionAlignment.alignBeatTimings({
+          beatTexts: slicedTexts,
+          words: aligned.words,
+          duration: scene.duration
+        });
+        if (ranges.length === slicedTexts.length) {
+          beatTimings = beatAssetPaths.map((assetPathItem, bIdx) => {
+            const range = ranges[bIdx] || ranges[ranges.length - 1];
+            return { assetPath: assetPathItem, startSec: range.startSec, endSec: range.endSec };
+          });
+        }
+      }
+      enrichedScenes.push({
+        ...scene,
+        secondaryAssetPath,
+        beatAssetPaths,
+        beatTimings,
+        words: burnSubtitles ? aligned.words : []
+      });
+    }
+    const allHaveSceneAudio = scenes.length > 0 && scenes.every(s => s.narrationStatus === 'intentional_silence' || Boolean(s.audioPath));
+    await this.remotionRenderer.renderVideo({
+      scenes: enrichedScenes,
+      audioPath: allHaveSceneAudio ? null : audioPath,
+      outputPath,
+      aspectRatio,
+      fadeSeconds: scenes.length > 1 ? (aspectRatio === '9:16' ? 0.45 : 0.55) : 0,
+      relatedVideoCta: aspectRatio === '9:16' ? { enabled: true, text: 'Tap full video here' } : null
+    });
+    return outputPath;
+  }
+
   async rebuildNarration(productionId, scenes, fallbackAudioPath, timestamp) {
     const hasSceneAudio = scenes.some(scene => scene.audioPath && scene.narrationStatus === 'current');
     const allCurrentWithoutSegments = scenes.every(scene => scene.narrationStatus === 'current' && !scene.audioPath);
@@ -667,7 +935,7 @@ class SceneRepairService {
         args.push('-i', scene.audioPath);
       }
     }
-    const filters = scenes.map((scene, index) => `[${index}:a]aresample=48000,apad,atrim=duration=${Number(scene.duration).toFixed(2)},asetpts=PTS-STARTPTS[a${index}]`);
+    const filters = scenes.map((scene, index) => `[${index}:a]aresample=48000,afade=t=in:st=0:d=0.015,apad,atrim=duration=${Number(scene.duration).toFixed(2)},asetpts=PTS-STARTPTS[a${index}]`);
     filters.push(`${scenes.map((_, index) => `[a${index}]`).join('')}concat=n=${scenes.length}:v=0:a=1[aout]`);
     args.push('-filter_complex', filters.join(';'), '-map', '[aout]', '-c:a', 'aac', outputPath);
     await runFFmpeg(args);
@@ -698,7 +966,7 @@ class SceneRepairService {
           if (require('fs').existsSync(alignPath)) {
             alignment = JSON.parse(require('fs').readFileSync(alignPath, 'utf8'));
           }
-        } catch (_) {}
+        } catch (_err) { /* ignore invalid alignment file */ }
       }
 
       if (alignment && alignment.characters && alignment.character_start_times_seconds) {

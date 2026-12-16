@@ -257,10 +257,20 @@
       toast.innerHTML = `<span class="toast-icon ${type}">${iconPath}</span><span class="toast-msg"></span>`;
       toast.querySelector('.toast-msg').textContent = message;
       toast.className = `toast ${type}`;
+      const feedback = $('#content-dialog')?.open ? $('#content-dialog-feedback') : null;
+      if (feedback) {
+        feedback.textContent = message;
+        feedback.className = `dialog-feedback ${type === 'error' ? 'error' : 'success'}`;
+      }
+      if (!toast.hasAttribute('popover')) toast.setAttribute('popover', 'manual');
+      try { if (toast.matches(':popover-open')) toast.hidePopover(); toast.showPopover(); } catch { /* popover fallback */ }
       void toast.offsetWidth;
       toast.classList.add('armed');
       clearTimeout(ui.toastTimer);
-      ui.toastTimer = setTimeout(() => toast.classList.add('hidden'), 4200);
+      ui.toastTimer = setTimeout(() => {
+        toast.classList.add('hidden');
+        try { if (toast.matches(':popover-open')) toast.hidePopover(); } catch { /* ignore */ }
+      }, 4200);
     };
   }
 

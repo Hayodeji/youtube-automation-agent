@@ -67,7 +67,8 @@ class SystemTest {
       { name: 'Reply Approval and Posting', test: () => this.testReplyApprovalAndPosting() },
       { name: 'Engagement AI Provider Wiring', test: () => this.testEngagementAIProviderWiring() },
       { name: 'Engagement Sync Schedule', test: () => this.testEngagementSyncSchedule() },
-      { name: 'Growth Experiment Refresh Schedule', test: () => this.testGrowthExperimentRefreshSchedule() }
+      { name: 'Growth Experiment Refresh Schedule', test: () => this.testGrowthExperimentRefreshSchedule() },
+      { name: 'Editorial Depth, Research, and Sync QA Upgrade', test: () => this.testEditorialAndSyncUpgrade() }
     ];
 
     let passed = 0;
@@ -3887,6 +3888,282 @@ class SystemTest {
     }
     const noService = new DailyAutomation({}, {}, {});
     await noService.refreshGrowthExperiments();
+  }
+
+  async testEditorialAndSyncUpgrade() {
+    const { TopicResearchService } = require('./utils/topic-research-service');
+    const { ScriptWriterAgent } = require('./agents/script-writer-agent');
+    const { OperatorService } = require('./utils/operator-service');
+
+    const researcher = new TopicResearchService({ timeoutMs: 250 });
+    const emptyRes = await researcher.researchTopic('');
+    if (!Array.isArray(emptyRes.sources) || emptyRes.sources.length !== 0 || emptyRes.brief !== '') {
+      throw new Error('TopicResearchService must return empty brief for blank topic');
+    }
+    const queryExtracted = researcher.extractSearchQuery("How Coca-Cola Became One of the World's Most Recognised Drinks");
+    if (!queryExtracted.includes('Coca-Cola') || queryExtracted.toLowerCase().includes('recognised')) {
+      throw new Error(`extractSearchQuery should focus on Coca-Cola entity, got "${queryExtracted}"`);
+    }
+
+    const writer = new ScriptWriterAgent({}, {});
+    const sections = writer.normalizeAISections([
+      {
+        title: 'Chapter 1',
+        content: ['Paragraph one explains how the inventor designed the prototype.'],
+        duration: 55,
+        visualPrompt: 'Wide laboratory workshop diorama',
+        secondaryVisualPrompt: 'Close-up of brass valve mechanism'
+      }
+    ], { topic: 'Test' });
+    if (sections[0].secondaryVisualPrompt !== 'Close-up of brass valve mechanism') {
+      throw new Error('normalizeAISections must preserve secondaryVisualPrompt');
+    }
+    const wordTotal = writer.countSpokenWords({
+      hook: { text: 'One single contract changed everything.' },
+      sections: [{ content: ['First sentence.', 'Second sentence here.'] }]
+    });
+    if (wordTotal !== 10) {
+      throw new Error(`Expected 10 spoken words, got ${wordTotal}`);
+    }
+
+    const fakeDb = { getRow: async () => ({ count: 0 }) };
+    const operator = new OperatorService(fakeDb);
+    const shortFail = await operator.runQualityChecks({
+      strategy: { topic: 'Depth Test', enforceMinDuration: true, targetMinDurationSeconds: 420 },
+      script: { title: 'Test Deep Dive?', hook: { text: 'Welcome back everyone!' }, fullScript: 'short script '.repeat(25) },
+      seo: { title: 'Test Deep Dive?', description: 'A full length documentary test description exceeding fifty chars.', tags: ['a', 'b', 'c'] },
+      assets: { finalVideo: { path: path.join(__dirname, 'test.js'), simulated: false }, audio: { path: path.join(__dirname, 'test.js'), simulated: false }, thumbnail: { path: path.join(__dirname, 'test.js'), simulated: false } },
+      scenes: [{ id: 's1', assetPath: path.join(__dirname, 'test.js'), audioPath: path.join(__dirname, 'test.js'), status: 'ready', narrationStatus: 'current', duration: 0.4 }]
+    }, {});
+    if (shortFail.passed || !shortFail.blockingFailures.includes('audio_sync') || !shortFail.blockingFailures.includes('pacing_depth')) {
+      throw new Error(`Expected audio_sync and pacing_depth blocking failures, got: ${JSON.stringify(shortFail.blockingFailures)}`);
+    }
+    const hookCheck = shortFail.checks.find(c => c.id === 'hook_quality');
+    if (!hookCheck || hookCheck.passed !== false) {
+      throw new Error('Generic greeting hook should fail advisory hook_quality check');
+    }
+
+    // Verify sanitizeTtsPcmBuffer removes double-pulse trailing bursts separated by a brief zero gap
+    const { sanitizeTtsPcmBuffer } = require('./utils/ffmpeg');
+    const sampleRate = 24000;
+    const totalPcmSamples = sampleRate; // 1.0s
+    const pcmBuf = Buffer.alloc(totalPcmSamples * 2, 0);
+    for (let i = 0; i < Math.round(sampleRate * 0.7); i++) {
+      pcmBuf.writeInt16LE(Math.round(Math.sin(i * 0.05) * 4000), i * 2);
+    }
+    // 0.70s..0.82s silent gap, 50ms burst1 (32500), 30ms zero gap, 60ms burst2 (32767 -> 31092)
+    for (let i = Math.round(sampleRate * 0.82); i < Math.round(sampleRate * 0.87); i++) {
+      pcmBuf.writeInt16LE(32500, i * 2);
+    }
+    for (let i = Math.round(sampleRate * 0.90); i < Math.round(sampleRate * 0.99); i++) {
+      pcmBuf.writeInt16LE(32767, i * 2);
+    }
+    for (let i = Math.round(sampleRate * 0.99); i < totalPcmSamples; i++) {
+      pcmBuf.writeInt16LE(31092, i * 2);
+    }
+    const cleanedPcm = sanitizeTtsPcmBuffer(pcmBuf, sampleRate);
+    let cleanedTailMax = 0;
+    const cleanTailStart = Math.max(0, cleanedPcm.length / 2 - Math.round(sampleRate * 0.1));
+    for (let i = cleanTailStart; i < cleanedPcm.length / 2; i++) {
+      cleanedTailMax = Math.max(cleanedTailMax, Math.abs(cleanedPcm.readInt16LE(i * 2)));
+    }
+    if (cleanedPcm.length >= pcmBuf.length || cleanedTailMax > 200) {
+      throw new Error(`sanitizeTtsPcmBuffer did not strip double-pulse trailing burst (tailMax=${cleanedTailMax})`);
+    }
+    // Also verify breath-preceded rail burst without silence gap (e.g. 1500 -> 32767)
+    const breathRailBuf = Buffer.alloc(totalPcmSamples * 2, 0);
+    for (let i = 0; i < Math.round(sampleRate * 0.93); i++) {
+      breathRailBuf.writeInt16LE(Math.round(Math.sin(i * 0.05) * 1500), i * 2);
+    }
+    for (let i = Math.round(sampleRate * 0.93); i < totalPcmSamples; i++) {
+      breathRailBuf.writeInt16LE(32767, i * 2);
+    }
+    const cleanedBreathRail = sanitizeTtsPcmBuffer(breathRailBuf, sampleRate);
+    let breathRailTailMax = 0;
+    for (let i = Math.max(0, cleanedBreathRail.length / 2 - Math.round(sampleRate * 0.05)); i < cleanedBreathRail.length / 2; i++) {
+      breathRailTailMax = Math.max(breathRailTailMax, Math.abs(cleanedBreathRail.readInt16LE(i * 2)));
+    }
+    if (cleanedBreathRail.length >= breathRailBuf.length || breathRailTailMax > 2000) {
+      throw new Error(`sanitizeTtsPcmBuffer did not strip breath-preceded rail burst (tailMax=${breathRailTailMax})`);
+    }
+
+    // Verify VisualGroundingService.auditSceneVisual rejects off-subject visuals and passes offline
+    const { VisualGroundingService } = require('./utils/visual-grounding-service');
+    const offlineGrounding = new VisualGroundingService({}, {});
+    const offlineAudit = await offlineGrounding.auditSceneVisual({
+      assetPath: path.join(__dirname, 'test.js'),
+      sceneLabel: 'Contour Bottle',
+      scriptText: 'Coca-Cola introduced a fluted contour glass bottle to stop copycats.'
+    });
+    if (!offlineAudit.passed || offlineAudit.verified !== false) {
+      throw new Error('Offline auditSceneVisual should fail-open cleanly');
+    }
+    const mockVisionGrounding = new VisualGroundingService({}, {
+      gemini: {
+        models: {
+          generateContent: async () => ({
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({
+                    passed: false,
+                    reason: 'Shows round sphere instead of fluted hourglass contour bottle',
+                    improvedPrompt: 'Hero close-up of iconic fluted hourglass Coca-Cola glass contour bottle with crown cap'
+                  })
+                }]
+              }
+            }]
+          })
+        }
+      }
+    });
+    const fakeImg = path.join(__dirname, 'test.js');
+    const failedAudit = await mockVisionGrounding.auditSceneVisual({
+      assetPath: fakeImg,
+      sceneLabel: 'Contour Bottle',
+      scriptText: 'Coca-Cola introduced a unique fluted glass bottle silhouette.'
+    });
+    if (failedAudit.passed !== false || !failedAudit.improvedPrompt.includes('contour bottle')) {
+      throw new Error('auditSceneVisual must report failed visual match and return improvedPrompt');
+    }
+
+    // Verify visualBeats propagation across ScriptWriterAgent -> SceneRepairService and Sources formatting in SEOOptimizerAgent
+    const hookNorm = writer.normalizeAIHook({
+      text: 'This drink started in a backyard kettle.',
+      visualPrompt: 'Beat one',
+      visualBeats: ['Beat one', 'Beat two', 'Beat three']
+    });
+    if (!Array.isArray(hookNorm.visualBeats) || hookNorm.visualBeats.length !== 3) {
+      throw new Error('normalizeAIHook must preserve visualBeats array');
+    }
+    const secWithBeats = writer.normalizeAISections([{
+      title: 'Crisis Chapter',
+      content: ['Everything almost collapsed in 1915.'],
+      visualBeats: ['Beat A', 'Beat B', 'Beat C']
+    }], { topic: 'Bottle' });
+    if (secWithBeats[0].visualBeats.length !== 3 || secWithBeats[0].secondaryVisualPrompt !== 'Beat B') {
+      throw new Error('normalizeAISections must preserve visualBeats and derive secondaryVisualPrompt');
+    }
+    const { buildInitialSceneManifest } = require('./utils/scene-repair-service');
+    const manifest = buildInitialSceneManifest({
+      estimatedDuration: '1:00',
+      script: {
+        hook: hookNorm,
+        mainContent: { sections: secWithBeats }
+      },
+      assets: {
+        audio: { path: path.join(__dirname, 'test.js'), simulated: false },
+        video: {
+          visualAssets: [fakeImg, fakeImg],
+          sceneBeats: [[fakeImg, fakeImg], [fakeImg, fakeImg, fakeImg]]
+        }
+      }
+    }, {});
+    if (!Array.isArray(manifest[1]?.beatAssetPaths) || manifest[1].beatAssetPaths.length !== 3) {
+      throw new Error('buildInitialSceneManifest must hydrate beatAssetPaths from assets.video.sceneBeats');
+    }
+
+    const { SEOOptimizerAgent } = require('./agents/seo-optimizer-agent');
+    const seoAgent = new SEOOptimizerAgent({}, {});
+    const enrichedDesc = seoAgent.appendResearchSources(
+      'Short story summary.',
+      { researchSources: [{ title: 'Coca-Cola History', url: 'https://en.wikipedia.org/wiki/Coca-Cola' }] },
+      { claims: [{ sourceUrls: ['https://en.wikipedia.org/wiki/Coca-Cola', 'https://example.org/contour-bottle'] }] }
+    );
+    if (!enrichedDesc.includes('Sources:') || !enrichedDesc.includes('https://en.wikipedia.org/wiki/Coca-Cola') || !enrichedDesc.includes('https://example.org/contour-bottle')) {
+      throw new Error('appendResearchSources must include deduplicated source URLs in YouTube description');
+    }
+    const alreadyHasSources = seoAgent.appendResearchSources('Summary\n\nSources:\n- Existing', {
+      researchSources: [{ title: 'Extra', url: 'https://example.org/other' }]
+    });
+    if (alreadyHasSources.includes('example.org/other')) {
+      throw new Error('appendResearchSources must not duplicate an existing Sources block');
+    }
+
+    // Verify per-explanation micro-beats and CaptionAlignmentService.alignBeatTimings
+    const beatSections = writer.normalizeAISections([{
+      title: 'Bottle Crisis',
+      beats: [
+        { text: 'Copycat brands flooded stores with straight glass bottles.', visualPrompt: 'Straight lookalike soda bottles lined up' },
+        { text: 'In 1915, designers sculpted a ribbed contour bottle.', visualPrompt: 'Fluted contour glass Coca-Cola bottle hero' }
+      ]
+    }], { topic: 'Coca-Cola' });
+    if (beatSections[0].beats.length !== 2 || beatSections[0].content.length !== 2 || beatSections[0].visualBeats[1] !== 'Fluted contour glass Coca-Cola bottle hero') {
+      throw new Error('normalizeAISections must derive content and visualBeats from structured micro-beats');
+    }
+    const { CaptionAlignmentService } = require('./utils/caption-alignment-service');
+    const alignSvc = new CaptionAlignmentService({});
+    const beatRanges = alignSvc.alignBeatTimings({
+      beatTexts: [
+        'Copycat brands flooded stores.',
+        'In 1915 designers built a ribbed bottle.'
+      ],
+      words: [
+        { word: 'Copycat', start: 0.0, end: 0.4 },
+        { word: 'brands', start: 0.4, end: 0.8 },
+        { word: 'flooded', start: 0.8, end: 1.2 },
+        { word: 'stores.', start: 1.2, end: 1.8 },
+        { word: 'In', start: 2.1, end: 2.3 },
+        { word: '1915', start: 2.3, end: 2.8 },
+        { word: 'designers', start: 2.8, end: 3.3 },
+        { word: 'built', start: 3.3, end: 3.7 },
+        { word: 'a', start: 3.7, end: 3.8 },
+        { word: 'ribbed', start: 3.8, end: 4.2 },
+        { word: 'bottle.', start: 4.2, end: 4.8 }
+      ],
+      duration: 5.2
+    });
+    if (beatRanges.length !== 2 || beatRanges[0].startSec !== 0 || beatRanges[1].startSec < 1.8 || beatRanges[1].endSec !== 5.2) {
+      throw new Error(`alignBeatTimings produced unexpected ranges: ${JSON.stringify(beatRanges)}`);
+    }
+
+    // Verify upgraded director beat metadata, AudioMasterService Foley events, MotionSceneRenderer HTML & .mp4 assetType
+    const directorSections = writer.normalizeAISections([{
+      title: 'Scale Explosion',
+      beats: [{
+        text: 'One dollar opened factories across America.',
+        visualPrompt: 'Map route pins lighting up',
+        visualMode: 'map_route',
+        sfx: 'radar_ping',
+        camera: 'push_in',
+        motionSpec: { template: 'map_route', title: '1899 Franchises', nodes: ['Atlanta', 'Dallas', 'New York'] }
+      }]
+    }], { topic: 'Coca-Cola' });
+    const dBeat = directorSections[0].beats[0];
+    if (dBeat.visualMode !== 'map_route' || dBeat.sfx !== 'radar_ping' || dBeat.motionSpec?.template !== 'map_route') {
+      throw new Error('normalizeAISections must preserve director beat metadata (visualMode, sfx, motionSpec)');
+    }
+
+    const fakeMp4 = path.join(__dirname, 'package.json').replace(/package\.json$/, 'fake_motion_beat.mp4');
+    const mp4Manifest = buildInitialSceneManifest({
+      script: { title: 'Test', mainContent: { sections: directorSections } },
+      assets: { audio: { path: path.join(__dirname, 'test.js'), simulated: false }, video: { visualAssets: [fakeMp4], sceneBeats: [[fakeMp4]] } }
+    }, {});
+    if (mp4Manifest[0]?.assetType !== 'video') {
+      throw new Error(`Expected .mp4 scene beat to classify as video assetType, got ${mp4Manifest[0]?.assetType}`);
+    }
+
+    const { AudioMasterService } = require('./utils/audio-master-service');
+    const audioMaster = new AudioMasterService({});
+    const foleyEvents = audioMaster.buildTimelineFoleyEvents([
+      { duration: 4.0, sfx: 'stamp', beatSfx: ['stamp', 'marker'], beatTimings: [{ startSec: 0, endSec: 2 }, { startSec: 2, endSec: 4 }] },
+      { duration: 5.0, sfx: 'whoosh' }
+    ], 0.4);
+    if (foleyEvents.length < 3 || foleyEvents[0].sfx !== 'stamp' || foleyEvents[1].sfx !== 'marker') {
+      throw new Error(`Unexpected Foley timeline events: ${JSON.stringify(foleyEvents)}`);
+    }
+
+    const { buildMotionSceneHtml } = require('./utils/motion-scene-renderer');
+    const motionHtml = buildMotionSceneHtml({ template: 'stat_rise_fall', title: 'Test Growth' }, { duration: 4.0 });
+    if (!motionHtml.includes('window.seekTo') || !motionHtml.includes('window.__EXPLAINER_READCHECK__')) {
+      throw new Error('buildMotionSceneHtml must expose deterministic seekTo and __EXPLAINER_READCHECK__ hooks');
+    }
+
+    const { ParallaxService } = require('./utils/parallax-service');
+    const parallaxSvc = new ParallaxService({});
+    if (!require('fs').existsSync(parallaxSvc.renderScript) || !require('fs').existsSync(path.join(__dirname, 'scripts', 'reverse_video_probe.py'))) {
+      throw new Error('Parallax renderer and reverse_video_probe scripts must exist on disk');
+    }
   }
 }
 
