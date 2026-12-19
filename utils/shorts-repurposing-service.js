@@ -860,7 +860,8 @@ class ShortsRepurposingService {
       containsSyntheticMedia: evidence.containsSyntheticMedia,
       contentType: 'short',
       sourceProductionId: productionId,
-      shortClipId: clip.id
+      shortClipId: clip.id,
+      allowRepublish: !clip.youtubeId
     });
     if (!schedule) {
       const error = new Error('The Short could not be scheduled because its rendered media or narration evidence is incomplete');

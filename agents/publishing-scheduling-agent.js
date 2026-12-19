@@ -57,12 +57,16 @@ class PublishingSchedulingAgent {
       this.logger.info(`Scheduling content: ${productionData.id}`);
       const existing = await this.db.getLatestScheduleEntry?.(productionData.id);
       if (existing) {
-        if (['scheduled', 'paused'].includes(existing.status) && !this.publishQueue.some(entry => entry.id === existing.id)) {
-          this.publishQueue.push(existing);
-          this.publishQueue.sort((a, b) => new Date(a.publishTime) - new Date(b.publishTime));
+        if (existing.status === 'published' && productionData.allowRepublish === true && this.db.deleteScheduleEntry) {
+          await this.db.deleteScheduleEntry(existing.id);
+        } else {
+          if (['scheduled', 'paused'].includes(existing.status) && !this.publishQueue.some(entry => entry.id === existing.id)) {
+            this.publishQueue.push(existing);
+            this.publishQueue.sort((a, b) => new Date(a.publishTime) - new Date(b.publishTime));
+          }
+          this.logger.info(`Reusing existing ${existing.status} schedule entry for: ${productionData.id}`);
+          return existing;
         }
-        this.logger.info(`Reusing existing ${existing.status} schedule entry for: ${productionData.id}`);
-        return existing;
       }
 
       const scheduleEntry = {
@@ -145,7 +149,10 @@ class PublishingSchedulingAgent {
       if (!scheduleEntry) {
         throw new Error(`Content not found in queue: ${contentId}`);
       }
-      if (scheduleEntry.status === 'published') return scheduleEntry;
+      if (scheduleEntry.status === 'published') {
+        await this.syncShortStatus(scheduleEntry, 'published');
+        return scheduleEntry;
+      }
       if (!await this.isNarrationReady(scheduleEntry.metadata?.audio || productionBundle?.assets?.audio)) {
         const error = new Error('Publishing is blocked because narration is missing or the intentional-silence override is incomplete');
         error.status = 409;
