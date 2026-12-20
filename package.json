@@ -19,7 +19,8 @@
     "agent:publishing": "node agents/publishing-scheduling-agent.js",
     "agent:analytics": "node agents/analytics-optimization-agent.js",
     "credentials:setup": "node utils/credential-manager.js setup",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test:editorial": "node --test tests/editorial-pipeline.test.js"
   },
   "dependencies": {
     "@google-cloud/local-auth": "^3.0.0",

@@ -140,7 +140,7 @@ Keep tags under YouTube's 500 character total guidance. Avoid fabricated statist
 
       this.logger.info(`Using AI SEO optimization via ${this.aiTextService.providerName}`);
       return {
-        title: String(parsed.title).trim().slice(0, 100),
+        title: strategy.packaging?.selected?.title || String(parsed.title).trim().slice(0, 100),
         description: String(parsed.description).trim().slice(0, 5000),
         tags
       };
@@ -215,42 +215,33 @@ Keep tags under YouTube's 500 character total guidance. Avoid fabricated statist
 
     return uniqueTags;
   }
-  async optimizeTitle(originalTitle, strategy) {
-    // YouTube title limit: 100 characters, optimal: 60-70
-    let optimizedTitle = originalTitle;
-    
-    // Add power words if not present
-    const powerWords = ['Ultimate', 'Complete', 'Essential', 'Proven', 'Secret', 'Amazing', 'Powerful'];
-    const hasPowerWord = powerWords.some(word => 
-      originalTitle.toLowerCase().includes(word.toLowerCase())
-    );
-    
-    if (!hasPowerWord && originalTitle.length < 60) {
-      const randomPowerWord = powerWords[Math.floor(Math.random() * powerWords.length)];
-      optimizedTitle = `${randomPowerWord} ${originalTitle}`;
+  async optimizeTitle(originalTitle, strategy = {}) {
+    // Packaging-first: a locked title is never rewritten by SEO.
+    if (strategy.packaging?.selected?.title) return strategy.packaging.selected.title;
+    let optimizedTitle = String(originalTitle || '').trim();
+
+    // Power-word/year stuffing is opt-in only; it is no longer a fallback.
+    if (strategy.allowSeoTitleStuffing === true) {
+      const powerWords = ['Ultimate', 'Complete', 'Essential', 'Proven', 'Secret', 'Amazing', 'Powerful'];
+      const hasPowerWord = powerWords.some(word =>
+        optimizedTitle.toLowerCase().includes(word.toLowerCase())
+      );
+      if (!hasPowerWord && optimizedTitle.length < 60) {
+        optimizedTitle = `${powerWords[0]} ${optimizedTitle}`;
+      }
+      const currentYear = new Date().getFullYear();
+      if (!optimizedTitle.includes(currentYear.toString()) && optimizedTitle.length < 70) {
+        optimizedTitle = `${optimizedTitle} (${currentYear})`;
+      }
     }
-    
-    // Add year if relevant and not present
-    const currentYear = new Date().getFullYear();
-    if (!optimizedTitle.includes(currentYear.toString()) && optimizedTitle.length < 70) {
-      optimizedTitle = `${optimizedTitle} (${currentYear})`;
-    }
-    
-    // Ensure primary keyword is in title
-    const primaryKeyword = strategy.keywords[0];
-    if (primaryKeyword && !optimizedTitle.toLowerCase().includes(primaryKeyword.toLowerCase())) {
+
+    const primaryKeyword = strategy.keywords?.[0];
+    if (strategy.appendPrimaryKeyword === true && primaryKeyword &&
+        !optimizedTitle.toLowerCase().includes(primaryKeyword.toLowerCase())) {
       optimizedTitle = `${optimizedTitle} - ${primaryKeyword}`;
     }
-    
-    // Truncate if too long
-    if (optimizedTitle.length > 100) {
-      optimizedTitle = optimizedTitle.substring(0, 97) + '...';
-    }
-    
-    // Capitalize properly
-    optimizedTitle = this.titleCase(optimizedTitle);
-    
-    return optimizedTitle;
+    if (optimizedTitle.length > 100) optimizedTitle = optimizedTitle.substring(0, 97) + '...';
+    return this.titleCase(optimizedTitle);
   }
 
   titleCase(str) {

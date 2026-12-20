@@ -158,6 +158,12 @@ class ThumbnailDesignerAgent {
   }
 
   generateSecondaryText(script, isBunnyTales = false) {
+    // Locked packaging wins (editorial step 3).
+    const locked = script.packaging?.thumbnailText ||
+      script.metadata?.strategy?.packaging?.thumbnails?.find(
+        item => item.id === script.metadata.strategy.packaging.selected?.thumbnailId
+      )?.text;
+    if (locked) return locked.toUpperCase();
     if (isBunnyTales) {
       const title = String(script?.title || '');
       const hook = String(script?.hook?.text || '');
@@ -173,13 +179,13 @@ class ThumbnailDesignerAgent {
       if (strategy.contentType === 'Tutorial') {
         return 'STEP BY STEP';
       } else if (strategy.contentType === 'List') {
-        return 'YOU WON\'T BELIEVE #1';
+        return 'TOP PICKS';
       } else if (strategy.contentType === 'Review') {
         return 'HONEST REVIEW';
       }
     }
     
-    return 'MUST WATCH';
+    return 'SEE WHY';
   }
 
   selectComposition() {
