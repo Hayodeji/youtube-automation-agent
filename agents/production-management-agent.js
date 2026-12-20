@@ -3,14 +3,6 @@ const fs = require('fs').promises;
 const { Logger } = require('../utils/logger');
 const { AIVideoGenerator } = require('../utils/ai-video-generator');
 const { SceneRepairService } = require('../utils/scene-repair-service');
-const { planScriptVisuals } = require('../utils/editorial/visual-planner');
-const { assertStoryboardVoiceLock } = require('../utils/editorial/voice-profile');
-const { buildCaptions, extractNarrationSegments } = require('../utils/editorial/caption-builder');
-const { mixAudio, resolveMixSettings } = require('../utils/editorial/audio-mixer');
-const {
-  evaluateQc, extractContactSheetFrames, buildContactSheet, renderContactSheetHtml
-} = require('../utils/editorial/qc-gate');
-const { getMediaDuration } = require('../utils/ffmpeg');
 
 class ProductionManagementAgent {
   constructor(db, credentials) {
@@ -21,10 +13,6 @@ class ProductionManagementAgent {
     this.assets = new Map();
     this.aiVideoGenerator = new AIVideoGenerator(credentials, { db });
     this.sceneRepair = new SceneRepairService(db, this.aiVideoGenerator, { logger: this.logger });
-    // Blueprint step 7 mixer; injectable for tests.
-    this.audioMixer = mixAudio;
-    // Blueprint step 8 QC frame extraction; injectable for tests.
-    this.qcFrameRunner = null;
   }
 
   async initialize() {
@@ -62,24 +50,7 @@ class ProductionManagementAgent {
     try {
       this.logger.info('Processing content for production...');
       
-      const { strategy, thumbnail, seo, jobId = null } = contentData;
-      // Blueprint step 5: plan visual beats (change at least every 7s)
-      // before any media generation, for storyboard and legacy scripts alike.
-      const planned = planScriptVisuals(contentData.script || {});
-      const script = planned.script;
-      // Blueprint step 6: one locked narrator + exact-narration captions.
-      // Editorial (storyboard) productions fail clearly if the locked
-      // voice is unavailable instead of silently switching voices.
-      const editorial = Boolean(script.storyboard?.scenes?.length);
-      const voiceProfile = editorial ? assertStoryboardVoiceLock(script.storyboard) : null;
-      this.aiVideoGenerator.editorialNarration = editorial;
-      this.aiVideoGenerator.voiceProfileId = voiceProfile?.id || null;
-      const captions = buildCaptions(script);
-      this.logger.info(
-        `Visual plan: ${planned.report.beatCount} beats across ${planned.report.sceneCount} scenes ` +
-        `(${planned.report.plannerBeatCount} planner-filled, ${planned.report.graphicBeatCount} graphic, ` +
-        `max gap ${planned.report.maxGapSeconds}s)`
-      );
+      const { strategy, script, thumbnail, seo, jobId = null } = contentData;
       
       // Create production entry
       const productionId = this.generateProductionId();
@@ -107,11 +78,6 @@ class ProductionManagementAgent {
           captionsGenerated: null,
           readyForUpload: null
         },
-        visualPlan: planned.report,
-        packaging: contentData.packaging || script.packaging || script.storyboard?.packaging || null,
-        voiceProfileId: voiceProfile?.id || null,
-        audioMix: contentData.audioMix || script.audioMix || script.storyboard?.audioMix || null,
-        captions: { cues: captions.cues, labels: captions.labels, style: captions.style },
         scheduledPublishTime: this.calculatePublishTime(strategy),
         priority: this.calculatePriority(strategy),
         estimatedDuration: script.duration,
@@ -130,8 +96,6 @@ class ProductionManagementAgent {
       
       // Generate audio narration
       await this.generateAudioNarration(productionData);
-      // Blueprint step 7: duck beds under narration + loudness normalise.
-      await this.mixProductionAudio(productionData);
       
       // Generate captions
       await this.generateCaptions(productionData);
@@ -139,23 +103,12 @@ class ProductionManagementAgent {
       // Final assembly
       await this.assembleVideo(productionData);
 
-      // Blueprint step 8: QC gate + contact sheet + repair routing.
-      // Editorial drafts that fail QC are flagged not publishable (G4)
-      // and blocked at publish (G5); legacy flow is unaffected.
-      await this.runQcGate(productionData);
-
       // Persist a scene-addressable production manifest for selective review and repair.
       await this.sceneRepair.initializeProduction(productionData, this.aiVideoGenerator.lastVideoResult || {});
 
-      // Mark as ready — or simulated / repair-required, when not publishable
+      // Mark as ready — or simulated, when no real video could be produced
       const simulated = Boolean(productionData.assets.finalVideo?.simulated);
-      if (productionData.assets.qcReport && !productionData.assets.qcReport.publishable) {
-        productionData.status = 'repair-required';
-        this.logger.warn(
-          `Content ${productionId} failed QC: ` +
-          `${productionData.assets.qcReport.failures.map(f => f.checkId).join(', ')}. ` +
-          'See repair plan; publishing is blocked until QC passes.');
-      } else if (simulated) {
+      if (simulated) {
         productionData.status = 'simulated';
         this.logger.warn(`Content ${productionId} produced PLACEHOLDER assets only — it will NOT be uploaded. Check your AI provider keys and FFmpeg installation.`);
       } else {
@@ -197,18 +150,72 @@ class ProductionManagementAgent {
       originalPath: scriptPath,
       ttsPath: scriptPath.replace('.json', '_tts.txt'),
       duration: script.duration,
-      sections: script.mainContent?.sections?.length || script.storyboard?.scenes?.length || 0,
-      voiceProfileId: script.storyboard?.voiceProfileId || null
+      sections: script.mainContent.sections.length
     };
   }
 
   formatScriptForTTS(script) {
-    // Single narration source shared with the caption builder: storyboard
-    // scenes are the exact narration; legacy scripts exclude greetings,
-    // invented credibility and section-title announcements.
-    return extractNarrationSegments(script)
-      .map(segment => segment.narration)
-      .join('\n\n') + '\n';
+    let ttsText = '';
+    
+    // Add hook
+    if (script.hook) {
+      ttsText += `${script.hook.text}\n\n`;
+    }
+    
+    // Add introduction
+    if (script.introduction) {
+      ttsText += `${script.introduction.greeting}\n`;
+      ttsText += `${script.introduction.topicIntro}\n`;
+      ttsText += `${script.introduction.valueProposition}\n`;
+      ttsText += `${script.introduction.credibility}\n\n`;
+    }
+    
+    // Add main content
+    if (script.mainContent && script.mainContent.sections) {
+      script.mainContent.sections.forEach((section, index) => {
+        ttsText += `Section ${index + 1}: ${section.title}\n`;
+        
+        if (Array.isArray(section.content)) {
+          section.content.forEach(line => {
+            if (typeof line === 'string' && !line.startsWith('[')) {
+              ttsText += `${line}\n`;
+            }
+          });
+        } else if (section.steps) {
+          section.steps.forEach(step => {
+            ttsText += `${step.title}. ${step.description}\n`;
+            ttsText += `${step.tip}\n`;
+          });
+        } else if (section.items) {
+          section.items.forEach(item => {
+            ttsText += `Number ${item.number}: ${item.title}. ${item.description}\n`;
+          });
+        } else if (typeof section.content === 'string') {
+          ttsText += `${section.content}\n`;
+        }
+        
+        ttsText += '\n';
+      });
+    }
+    
+    // Add conclusion
+    if (script.conclusion) {
+      script.conclusion.recap.forEach(line => {
+        if (typeof line === 'string') {
+          ttsText += `${line}\n`;
+        }
+      });
+      ttsText += `\n${script.conclusion.finalThought}\n\n`;
+    }
+    
+    // Add CTA
+    if (script.callToAction) {
+      ttsText += `${script.callToAction.subscribe}\n`;
+      ttsText += `${script.callToAction.like}\n`;
+      ttsText += `${script.callToAction.comment}\n`;
+    }
+    
+    return ttsText;
   }
 
   async processThumbnail(thumbnail, script) {
@@ -317,9 +324,6 @@ class ProductionManagementAgent {
       
       productionData.assets.video = {
         visualAssets: visualAssets,
-        visualPlan: productionData.visualPlan || null,
-        visualBeats: (script.storyboard?.scenes || script.mainContent?.sections || [])
-          .flatMap(scene => (scene.visualBeats || []).map(beat => ({ sceneId: scene.sceneId || null, ...beat }))),
         duration: productionData.estimatedDuration,
         format: 'mp4',
         resolution: '1920x1080',
@@ -435,11 +439,7 @@ class ProductionManagementAgent {
       const ttsText = await fs.readFile(productionData.assets.script.ttsPath, 'utf8');
       
       // Generate audio using AI TTS and retain the provider evidence returned by the generator.
-      const generatedPath = await this.aiVideoGenerator.generateTTSAudio(ttsText, audioPath, {
-        editorial: Boolean(productionData.script.storyboard?.scenes?.length),
-        voiceProfileId: productionData.voiceProfileId || undefined,
-        format: productionData.script.storyboard?.format || null
-      });
+      const generatedPath = await this.aiVideoGenerator.generateTTSAudio(ttsText, audioPath);
       const evidence = this.aiVideoGenerator.lastNarrationResult || {};
       const usable = await this.aiVideoGenerator.isUsableAudioFile(generatedPath);
 
@@ -453,9 +453,6 @@ class ProductionManagementAgent {
         simulated: !usable,
         provider: evidence.provider || null,
         model: evidence.model || null,
-        voiceProfileId: evidence.voiceProfileId || productionData.voiceProfileId || null,
-        voiceId: evidence.voiceId || null,
-        language: evidence.language || null,
         externalTaskId: evidence.externalTaskId || null,
         generatedAt: evidence.generatedAt || new Date().toISOString(),
         cost: evidence.cost || {},
@@ -471,123 +468,113 @@ class ProductionManagementAgent {
     }
   }
 
-  async mixProductionAudio(productionData) {
-    const audio = productionData.assets.audio;
-    if (!audio || audio.simulated || !audio.path) return audio;
-    const editorial = Boolean(productionData.script.storyboard?.scenes?.length);
-    const config = productionData.audioMix || {};
-    const settings = resolveMixSettings(config.settings || config);
-    const musicPath = config.musicPath || null;
-    const sceneSoundPath = config.sceneSoundPath || null;
-    let durationSec = null;
-    try {
-      durationSec = await getMediaDuration(audio.path);
-    } catch (_error) {
-      durationSec = Number(productionData.estimatedDuration) || null;
-    }
-    const mixedPath = path.join(
-      __dirname, '..', 'data', 'audio', `${productionData.id}_mixed.mp3`
-    );
-    try {
-      const result = await this.audioMixer({
-        narrationPath: audio.path,
-        musicPath,
-        sceneSoundPath,
-        outputPath: mixedPath,
-        durationSec,
-        settings,
-        editorial
-      });
-      audio.mix = {
-        status: result.status,
-        profileId: result.profileId,
-        settings: result.settings,
-        ducking: result.ducking || null,
-        beds: result.beds || [],
-        musicPath,
-        sceneSoundPath,
-        targetLufs: result.targetLufs,
-        targetTruePeakDb: result.targetTruePeakDb,
-        measuredLufs: result.measured?.integratedLufs ?? null,
-        measuredTruePeakDb: result.measured?.truePeakDb ?? null,
-        loudness: result.loudness || null,
-        linear: result.linear ?? null,
-        error: result.error || null
-      };
-      if (result.status === 'ready' && result.path) {
-        audio.narrationPath = audio.path;
-        audio.path = result.path;
-        audio.mixed = true;
-        this.logger.info(
-          `Audio mixed: ${audio.mix.measuredLufs} LUFS, ${audio.mix.measuredTruePeakDb} dBTP ` +
-          `(target ${result.targetLufs} LUFS / <=${result.targetTruePeakDb} dBTP)`
-        );
-      } else {
-        // Legacy/unmeasured: keep the narration file, but say so plainly.
-        this.logger.warn(`Audio mix not verified (${result.status}): ${result.error || 'no measurement'}`);
-      }
-    } catch (error) {
-      // Editorial loudness failures block assembly instead of shipping
-      // unmeasured audio; narration evidence stays on the asset.
-      audio.mix = {
-        status: 'failed',
-        profileId: settings.profileId,
-        settings,
-        musicPath,
-        sceneSoundPath,
-        targetLufs: settings.targetLufs,
-        targetTruePeakDb: settings.truePeakDb,
-        measuredLufs: error.evidence?.measured?.integratedLufs ?? null,
-        measuredTruePeakDb: error.evidence?.measured?.truePeakDb ?? null,
-        loudness: error.evidence?.loudness || null,
-        errorCode: error.code || null,
-        error: error.message
-      };
-      audio.status = 'loudness-unverified';
-      this.logger.error('Audio mix failed loudness verification:', error);
-    }
-    return audio;
-  }
-
   async generateCaptions(productionData) {
     this.logger.info('Generating captions...');
-
-    const built = buildCaptions(productionData.script);
-    const captionsDir = path.join(__dirname, '..', 'data', 'captions');
-    const captionsPath = path.join(captionsDir, `${productionData.id}_captions.srt`);
-    const vttPath = path.join(captionsDir, `${productionData.id}_captions.vtt`);
-    const assPath = path.join(captionsDir, `${productionData.id}_captions.ass`);
-
-    await fs.mkdir(captionsDir, { recursive: true });
-    await fs.writeFile(captionsPath, built.srt);
-    await fs.writeFile(vttPath, built.vtt);
-    await fs.writeFile(assPath, built.ass);
-
+    
+    const captionsPath = path.join(__dirname, '..', 'data', 'captions', `${productionData.id}_captions.srt`);
+    
+    // Generate SRT captions based on script timing
+    const captions = await this.createSRTCaptions(productionData);
+    
+    await fs.mkdir(path.dirname(captionsPath), { recursive: true });
+    await fs.writeFile(captionsPath, captions);
+    
     productionData.assets.captions = {
       path: captionsPath,
-      vttPath,
-      assPath,
       format: 'srt',
       language: 'en',
-      autoGenerated: true,
-      cues: built.cues,
-      labels: built.labels,
-      style: built.style,
-      srt: built.srt,
-      vtt: built.vtt,
-      ass: built.ass
+      autoGenerated: true
     };
-    productionData.captions = {
-      cues: built.cues, labels: built.labels, style: built.style
-    };
-
+    
     productionData.timeline.captionsGenerated = new Date().toISOString();
-
+    
     return captionsPath;
   }
 
   async createSRTCaptions(productionData) {
-    return buildCaptions(productionData.script).srt;
+    const { script } = productionData;
+    let srt = '';
+    let captionIndex = 1;
+    let currentTime = 0;
+    
+    // Helper function to format time for SRT
+    const formatSRTTime = (seconds) => {
+      const hours = Math.floor(seconds / 3600);
+      const minutes = Math.floor((seconds % 3600) / 60);
+      const secs = Math.floor(seconds % 60);
+      const ms = Math.floor((seconds % 1) * 1000);
+      
+      return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')},${ms.toString().padStart(3, '0')}`;
+    };
+    
+    // Process script sections for captions
+    const processText = (text, startTime, duration) => {
+      const words = text.split(' ');
+      const wordsPerCaption = 8; // Optimal words per caption
+      
+      for (let i = 0; i < words.length; i += wordsPerCaption) {
+        const captionWords = words.slice(i, i + wordsPerCaption);
+        const captionDuration = (duration / Math.ceil(words.length / wordsPerCaption));
+        const captionStartTime = startTime + (i / words.length) * duration;
+        const captionEndTime = captionStartTime + captionDuration;
+        
+        srt += `${captionIndex}\n`;
+        srt += `${formatSRTTime(captionStartTime)} --> ${formatSRTTime(captionEndTime)}\n`;
+        srt += `${captionWords.join(' ')}\n\n`;
+        
+        captionIndex++;
+      }
+    };
+    
+    // Hook
+    if (script.hook && script.hook.text) {
+      processText(script.hook.text, currentTime, 5);
+      currentTime += 5;
+    }
+    
+    // Introduction
+    if (script.introduction) {
+      const introText = `${script.introduction.greeting} ${script.introduction.topicIntro} ${script.introduction.valueProposition}`;
+      processText(introText, currentTime, 15);
+      currentTime += 15;
+    }
+    
+    // Main content
+    if (script.mainContent && script.mainContent.sections) {
+      script.mainContent.sections.forEach(section => {
+        let sectionText = '';
+        
+        if (Array.isArray(section.content)) {
+          sectionText = section.content.filter(line => 
+            typeof line === 'string' && !line.startsWith('[')
+          ).join(' ');
+        } else if (section.steps) {
+          sectionText = section.steps.map(step => 
+            `${step.title}. ${step.description}`
+          ).join(' ');
+        } else if (section.items) {
+          sectionText = section.items.map(item => 
+            `Number ${item.number}: ${item.title}. ${item.description}`
+          ).join(' ');
+        } else if (typeof section.content === 'string') {
+          sectionText = section.content;
+        }
+        
+        if (sectionText) {
+          processText(sectionText, currentTime, section.duration || 60);
+          currentTime += section.duration || 60;
+        }
+      });
+    }
+    
+    // Conclusion
+    if (script.conclusion) {
+      const conclusionText = script.conclusion.recap.join(' ') + ' ' + script.conclusion.finalThought;
+      processText(conclusionText, currentTime, 30);
+      currentTime += 30;
+    }
+    
+    return srt;
   }
 
   async assembleVideo(productionData) {
@@ -596,10 +583,6 @@ class ProductionManagementAgent {
     try {
       const finalVideoPath = path.join(__dirname, '..', 'data', 'videos', `${productionData.id}_final.mp4`);
       const narrationReady = await this.aiVideoGenerator.isUsableAudioFile(productionData.assets.audio?.path);
-      if (productionData.assets.audio?.mix?.status === 'failed') {
-        this.logger.warn('Final assembly is blocked: editorial audio mix failed loudness verification.');
-        return await this.simulateVideoAssembly(productionData, 'Audio loudness not verified');
-      }
       if (!narrationReady && productionData.assets.audio?.intentionalSilence !== true) {
         this.logger.warn('Final assembly is blocked until narration succeeds or the operator explicitly confirms an intentional silent video.');
         return await this.simulateVideoAssembly(productionData, 'Narration is missing');
@@ -626,14 +609,12 @@ class ProductionManagementAgent {
       // Get file stats
       const stats = await fs.stat(finalVideoPath);
       
-      const storyboard = productionData.script.storyboard;
       productionData.assets.finalVideo = {
         path: finalVideoPath,
         fileSize: stats.size,
-        duration: productionData.estimatedDuration || storyboard?.targetSeconds || null,
+        duration: productionData.estimatedDuration,
         generatedWith: 'AI',
-        resolution: storyboard?.aspectRatio === '9:16' ? '1080x1920' : '1920x1080',
-        fps: 30,
+        resolution: '1920x1080',
         format: 'mp4',
         provider: this.aiVideoGenerator.lastVideoResult || { actualProvider: 'slideshow', model: 'local-ffmpeg' }
       };
@@ -649,75 +630,6 @@ class ProductionManagementAgent {
       // Fallback to simulation
       return await this.simulateVideoAssembly(productionData);
     }
-  }
-
-  /**
-   * Blueprint step 8: automated QC after assembly. Editorial (storyboard)
-   * productions get a schema-conforming QC report, an HTML contact sheet
-   * (ffmpeg frames when a real draft exists, labelled placeholders
-   * otherwise) and a per-stage scene-repair plan on their assets.
-   * Legacy productions skip QC entirely.
-   */
-  async runQcGate(productionData) {
-    const storyboard = productionData.script?.storyboard;
-    if (!storyboard?.scenes?.length) return null;
-
-    const packaging = productionData.packaging || productionData.script.packaging || null;
-    const report = evaluateQc({
-      storyboard,
-      packaging,
-      assets: productionData.assets,
-      evidence: {
-        title: productionData.seo?.title || productionData.script.title || null,
-        thumbnailText: productionData.assets.thumbnail?.text || null
-      }
-    });
-
-    const qcDir = path.join(__dirname, '..', 'data', 'qc');
-    const framesDir = path.join(qcDir, `${productionData.id}-frames`);
-    const finalVideo = productionData.assets.finalVideo || {};
-    const frames = await extractContactSheetFrames({
-      videoPath: finalVideo.simulated ? null : finalVideo.path,
-      storyboard,
-      outputDir: framesDir,
-      ...(this.qcFrameRunner ? { runner: this.qcFrameRunner } : {})
-    }).catch(error => storyboard.scenes.map(scene => ({
-      sceneId: scene.sceneId, framePath: '', placeholder: true,
-      notes: `Frame extraction failed: ${error.message}`
-    })));
-    report.frames = frames.map(frame => ({
-      sceneId: frame.sceneId,
-      framePath: frame.framePath || '',
-      notes: frame.notes
-    }));
-
-    const sheet = buildContactSheet({
-      storyboard, packaging, qcReport: report,
-      captions: productionData.assets.captions, frames
-    });
-    // Frames live in <id>-frames/ beside the sheet HTML.
-    for (const scene of sheet.scenes) {
-      if (scene.frameSrc) scene.frameSrc = `${productionData.id}-frames/${scene.frameSrc}`;
-    }
-    const html = renderContactSheetHtml(sheet);
-    const contactSheetPath = path.join(qcDir, `${productionData.id}_contact-sheet.html`);
-    await fs.mkdir(qcDir, { recursive: true });
-    await fs.writeFile(contactSheetPath, html);
-
-    productionData.assets.qcReport = report;
-    productionData.assets.contactSheet = { path: contactSheetPath, html, scenes: sheet.scenes };
-    productionData.assets.repairPlan = report.repairPlan;
-    productionData.qcReport = report;
-    productionData.repairPlan = report.repairPlan;
-    if (productionData.assets.finalVideo) {
-      productionData.assets.finalVideo.publishable = report.publishable;
-    }
-    this.logger.info(
-      `QC verdict: ${report.verdict}` +
-      (report.failures.length
-        ? ` (blockers: ${report.failures.map(f => f.checkId).join(', ')})`
-        : ' — ready for G4 review'));
-    return report;
   }
 
   async getPipelineStatus() {
@@ -759,41 +671,24 @@ class ProductionManagementAgent {
   // Helper method to create visual prompts from script content
   createVisualPromptsFromScript(script) {
     const prompts = [];
-
-    // Editorial storyboard: one prompt per scene, carrying its planned
-    // visual beats so generation follows the beat plan, not a static hold.
-    if (script.storyboard?.scenes?.length) {
-      for (const scene of script.storyboard.scenes) {
-        const beats = (scene.visualBeats || [])
-          .map(beat => `${beat.atSec}s ${beat.change}`)
-          .join('; ');
-        prompts.push(
-          `${scene.visual || scene.onScreenText || script.title}. ` +
-          `Visual beats: ${beats}. Clear visual storytelling, no captions or on-screen text.`
-        );
-      }
-      return prompts;
-    }
-
-    // Legacy sections (beats attached by the visual planner when present)
+    
+    // Title prompt
     prompts.push(`${script.title}, clear visual storytelling`);
+    
+    // Content-based prompts
     if (script.mainContent && script.mainContent.sections) {
       script.mainContent.sections.forEach(section => {
         if (section.title) {
-          const beats = (section.visualBeats || []).map(beat => beat.change).join('; ');
-          prompts.push(
-            `${section.title}, relevant explanatory visual` +
-            (beats ? `. Visual beats: ${beats}` : '')
-          );
+          prompts.push(`${section.title}, relevant explanatory visual`);
         }
       });
     }
-
+    
     // Ensure we have at least 3 prompts
     while (prompts.length < 3) {
       prompts.push(`${script.title || 'Video topic'}, supporting explanatory visual`);
     }
-
+    
     return prompts.slice(0, 5); // Limit to 5 for cost control
   }
 
@@ -814,8 +709,6 @@ class ProductionManagementAgent {
       simulated: true,
       provider: this.aiVideoGenerator.lastNarrationResult?.provider || 'simulation',
       model: this.aiVideoGenerator.lastNarrationResult?.model || null,
-      voiceProfileId: this.aiVideoGenerator.lastNarrationResult?.voiceProfileId || productionData.voiceProfileId || null,
-      voiceId: this.aiVideoGenerator.lastNarrationResult?.voiceId || null,
       externalTaskId: this.aiVideoGenerator.lastNarrationResult?.externalTaskId || null,
       generatedAt: this.aiVideoGenerator.lastNarrationResult?.generatedAt || new Date().toISOString(),
       cost: this.aiVideoGenerator.lastNarrationResult?.cost || { billed: false },

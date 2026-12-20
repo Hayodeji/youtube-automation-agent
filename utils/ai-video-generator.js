@@ -7,10 +7,6 @@ const sharp = require('sharp');
 const { Logger } = require('./logger');
 const { runFFmpeg, getMediaDuration, checkFFmpeg, ffmpegInstallHint } = require('./ffmpeg');
 const { MediaGenerationService } = require('./media-generation-service');
-const { planScriptVisuals } = require('./editorial/visual-planner');
-const { escapeHtml, graphicStyles, renderGraphicSlide } = require('./editorial/graphic-templates');
-const { resolveVoiceProfile, prepareNarrationForTTS } = require('./editorial/voice-profile');
-const { buildCaptions, withBeatCaptions, captionStyles, captionHtml, labelHtml } = require('./editorial/caption-builder');
 
 const DEFAULT_OPENAI_IMAGE_MODEL = 'gpt-image-2.6-flare';
 
@@ -73,8 +69,6 @@ class AIVideoGenerator {
     this.getMediaDuration = options.getMediaDuration || getMediaDuration;
     this.lastVideoResult = null;
     this.lastNarrationResult = null;
-    this.voiceProfileId = options.voiceProfileId || null;
-    this.editorialNarration = Boolean(options.editorialNarration);
     
     // Initialize AI services with graceful fallback
     const openaiKey = resolvedCredentials.openai?.apiKey || process.env.OPENAI_API_KEY;
@@ -119,50 +113,28 @@ class AIVideoGenerator {
       : null);
   }
 
-  availableVoiceProviders() {
-    const available = [];
-    if (this.elevenLabsApiKey && this.elevenLabsVoiceId) available.push('elevenlabs');
-    if (this.openai) available.push('openai');
-    if (this.gemini) available.push('gemini');
-    return available;
-  }
-
-  // Blueprint step 6: narration resolves through the locked voice profile.
-  // Editorial productions fail clearly when the locked voice is unavailable
-  // instead of silently switching provider/voice; legacy flows keep the
-  // simulation placeholder when nothing is configured.
-  resolveNarrationVoice(options = {}) {
-    return resolveVoiceProfile({
-      voiceProfileId: options.voiceProfileId || this.voiceProfileId || undefined,
-      format: options.format || null,
-      provider: options.provider || null,
-      availableProviders: this.availableVoiceProviders(),
-      configuredVoiceIds: { elevenlabs: this.elevenLabsVoiceId },
-      editorial: options.editorial ?? this.editorialNarration
-    });
-  }
-
-  async generateTTSAudio(text, outputPath, options = {}) {
+  async generateTTSAudio(text, outputPath) {
     this.logger.info('Generating TTS audio...');
     this.lastNarrationResult = null;
-    let resolution = null;
     let provider = 'simulation';
     let model = null;
 
     try {
-      resolution = this.resolveNarrationVoice(options);
-      provider = resolution.provider;
-      model = resolution.model;
-      const spokenText = prepareNarrationForTTS(text, resolution.voiceProfileId);
       let generatedPath;
-      if (provider === 'elevenlabs') {
-        generatedPath = await this.generateElevenLabsTTS(spokenText, outputPath, resolution);
-      } else if (provider === 'openai') {
-        generatedPath = await this.generateOpenAITTS(spokenText, outputPath, resolution);
-      } else if (provider === 'gemini') {
-        generatedPath = await this.generateGeminiTTS(spokenText, outputPath, resolution);
+      if (this.elevenLabsApiKey && this.elevenLabsVoiceId) {
+        provider = 'elevenlabs';
+        model = this.elevenLabsModel;
+        generatedPath = await this.generateElevenLabsTTS(text, outputPath);
+      } else if (this.openai) {
+        provider = 'openai';
+        model = 'gpt-4o-mini-tts';
+        generatedPath = await this.generateOpenAITTS(text, outputPath);
+      } else if (this.gemini) {
+        provider = 'gemini';
+        model = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
+        generatedPath = await this.generateGeminiTTS(text, outputPath);
       } else {
-        generatedPath = await this.simulateTTSGeneration(spokenText, outputPath);
+        generatedPath = await this.simulateTTSGeneration(text, outputPath);
       }
 
       const usable = await this.isUsableAudioFile(generatedPath);
@@ -171,9 +143,6 @@ class AIVideoGenerator {
         path: generatedPath,
         provider,
         model,
-        voiceProfileId: resolution.voiceProfileId,
-        voiceId: resolution.voiceId,
-        language: resolution.language,
         externalTaskId: null,
         generatedAt: new Date().toISOString(),
         simulated: !usable,
@@ -182,12 +151,8 @@ class AIVideoGenerator {
       return generatedPath;
     } catch (error) {
       this.lastNarrationResult = {
-        status: 'failed', path: null, provider, model,
-        voiceProfileId: resolution?.voiceProfileId || this.voiceProfileId || null,
-        voiceId: resolution?.voiceId || null,
-        externalTaskId: null,
+        status: 'failed', path: null, provider, model, externalTaskId: null,
         generatedAt: new Date().toISOString(), simulated: false, error: error.message,
-        errorCode: error.code || null,
         cost: { provider, amount: null, currency: null, invoiceRequired: provider !== 'simulation' }
       };
       this.logger.error('TTS generation failed:', error);
@@ -195,18 +160,17 @@ class AIVideoGenerator {
     }
   }
 
-  async generateElevenLabsTTS(text, outputPath, resolution = null) {
-    const voiceId = resolution?.voiceId || this.elevenLabsVoiceId;
-    const url = `https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`;
+  async generateElevenLabsTTS(text, outputPath) {
+    const url = `https://api.elevenlabs.io/v1/text-to-speech/${this.elevenLabsVoiceId}`;
     
     const data = {
       text: text,
-      model_id: resolution?.model || this.elevenLabsModel,
+      model_id: this.elevenLabsModel,
       voice_settings: {
-        stability: resolution?.settings?.stability ?? 0.55,
-        similarity_boost: resolution?.settings?.similarityBoost ?? 0.8,
-        style: resolution?.settings?.style ?? 0.0,
-        use_speaker_boost: resolution?.settings?.speakerBoost ?? true
+        stability: 0.5,
+        similarity_boost: 0.8,
+        style: 0.0,
+        use_speaker_boost: true
       }
     };
 
@@ -234,12 +198,12 @@ class AIVideoGenerator {
     });
   }
 
-  async generateOpenAITTS(text, outputPath, resolution = null) {
+  async generateOpenAITTS(text, outputPath) {
     const response = await this.openai.audio.speech.create({
-      model: resolution?.model || 'gpt-4o-mini-tts',
-      voice: resolution?.voiceId || 'coral',
+      model: "gpt-4o-mini-tts",
+      voice: "coral",
       input: text,
-      speed: resolution?.settings?.rate ?? 1.0
+      speed: 1.0
     });
 
     const buffer = Buffer.from(await response.arrayBuffer());
@@ -249,10 +213,9 @@ class AIVideoGenerator {
     return outputPath;
   }
 
-  async generateGeminiTTS(text, outputPath, resolution = null) {
-    // Locked voice/model from the profile; env vars no longer switch them.
-    const model = resolution?.model || 'gemini-3.8-flash-tts';
-    const voiceName = resolution?.voiceId || 'Kore';
+  async generateGeminiTTS(text, outputPath) {
+    const model = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
+    const voiceName = process.env.GEMINI_TTS_VOICE || 'Kore';
 
     const response = await this.gemini.models.generateContent({
       model,
@@ -599,11 +562,9 @@ class AIVideoGenerator {
     const browser = await chromium.launch();
     const slidesDir = path.join(path.dirname(outputPath), 'slides');
 
-    const portrait = script.storyboard?.aspectRatio === '9:16';
-    const viewport = portrait ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 };
     try {
       const page = await browser.newPage();
-      await page.setViewportSize(viewport);
+      await page.setViewportSize({ width: 1920, height: 1080 });
 
       // Create HTML for slideshow (only real image files can be embedded)
       const imageAssets = await this.filterImageAssets(visualAssets);
@@ -633,10 +594,7 @@ class AIVideoGenerator {
 
       const videoPath = outputPath.replace('.mp4', '_visual.mp4');
       const duration = await this.resolveSlideshowDuration(script, audioPath);
-      await this.renderSlidesToVideo(stills, duration, videoPath, {
-        ...viewport,
-        durations: this.slideshowSlideDurations(script)
-      });
+      await this.renderSlidesToVideo(stills, duration, videoPath);
 
       // Add audio
       await this.addAudioToVideo(videoPath, audioPath, outputPath);
@@ -657,43 +615,19 @@ class AIVideoGenerator {
     }
   }
 
-  // Per-slide durations from planned visual beats (storyboard) so each beat
-  // holds until the next planned change; null for legacy equal splits.
-  slideshowSlideDurations(script) {
-    if (!script.storyboard?.scenes?.length) return null;
-    const { storyboard } = planScriptVisuals(script).script;
-    const durations = [];
-    for (const scene of storyboard.scenes) {
-      scene.visualBeats.forEach((beat, index) => {
-        const next = scene.visualBeats[index + 1];
-        durations.push(Math.max(0.5, (next ? next.atSec : scene.endSec) - beat.atSec));
-      });
-    }
-    return durations.length ? durations : null;
-  }
-
-  async renderSlidesToVideo(stills, totalDuration, videoPath, options = {}) {
+  async renderSlidesToVideo(stills, totalDuration, videoPath) {
     if (stills.length === 0) {
       throw new Error('No slides to render');
     }
 
     const fade = 0.5;
     const overlapDuration = fade * Math.max(0, stills.length - 1);
-    // Beat durations are scaled to the resolved total so narration timing wins.
-    let durations;
-    if (Array.isArray(options.durations) && options.durations.length === stills.length) {
-      const plannedTotal = options.durations.reduce((sum, value) => sum + value, 0) || 1;
-      const scale = (totalDuration + overlapDuration) / plannedTotal;
-      durations = options.durations.map(value => Math.max(0.5, value * scale));
-    } else {
-      const perSlide = Math.max(2, (totalDuration + overlapDuration) / stills.length);
-      durations = stills.map(() => perSlide);
-    }
+    const perSlide = Math.max(2, (totalDuration + overlapDuration) / stills.length);
 
     const args = ['-y'];
-    stills.forEach((still, index) => {
-      args.push('-loop', '1', '-t', durations[index].toFixed(2), '-framerate', '30', '-i', still);
-    });
+    for (const still of stills) {
+      args.push('-loop', '1', '-t', perSlide.toFixed(2), '-framerate', '30', '-i', still);
+    }
 
     if (stills.length === 1) {
       args.push('-vf', 'format=yuv420p', '-c:v', 'libx264', videoPath);
@@ -704,13 +638,11 @@ class AIVideoGenerator {
     // Chain crossfades: transition k starts fade seconds before slide k ends
     const filters = [];
     let prev = '[0:v]';
-    let elapsed = durations[0];
     for (let i = 1; i < stills.length; i++) {
       const out = `[v${i}]`;
-      const offset = Math.max(0, elapsed - fade * i).toFixed(2);
+      const offset = (i * (perSlide - fade)).toFixed(2);
       filters.push(`${prev}[${i}:v]xfade=transition=fade:duration=${fade}:offset=${offset}${out}`);
       prev = out;
-      elapsed += durations[i];
     }
     filters.push(`${prev}format=yuv420p[vfinal]`);
 
@@ -755,42 +687,7 @@ class AIVideoGenerator {
     return images;
   }
 
-  // One slide per planned visual beat: graphic-template beats render their
-  // data-driven template; other beats render the scene label over its asset.
-  generateBeatSlides(script, visualAssets) {
-    const planned = planScriptVisuals(script).script;
-    const captions = buildCaptions(planned);
-    const storyboard = withBeatCaptions(planned.storyboard, captions);
-    const aspectRatio = storyboard.aspectRatio || '16:9';
-    const slides = [];
-    storyboard.scenes.forEach((scene, sceneIndex) => {
-      const asset = visualAssets.length
-        ? visualAssets[Math.min(sceneIndex, visualAssets.length - 1)]
-        : null;
-      for (const beat of scene.visualBeats) {
-        if (beat.template) {
-          const graphic = renderGraphicSlide(beat.template, beat.data || {}, { aspectRatio });
-          // Caption overlay inside the graphic slide; the template title
-          // carries the label, captions stay a separate track below it.
-          slides.push(graphic.replace(/<\/div>$/, `${captionHtml(beat.caption)}</div>`));
-        } else {
-          slides.push(`
-        <div class="slide" data-scene="${escapeHtml(scene.sceneId)}" data-beat-type="${escapeHtml(beat.type || 'camera-move')}">
-            ${asset ? `<img class="background-image" src="${asset}" /><div class="scrim"></div>` : ''}
-            ${labelHtml(scene.onScreenText)}
-            ${captionHtml(beat.caption)}
-        </div>`);
-        }
-      }
-    });
-    return slides;
-  }
-
   createSlideshowHTML(script, visualAssets) {
-    const portrait = script.storyboard?.aspectRatio === '9:16';
-    const beatSlides = script.storyboard?.scenes?.length
-      ? this.generateBeatSlides(script, visualAssets)
-      : null;
     return `
 <!DOCTYPE html>
 <html>
@@ -799,8 +696,8 @@ class AIVideoGenerator {
         body {
             margin: 0;
             padding: 0;
-            width: ${portrait ? 1080 : 1920}px;
-            height: ${portrait ? 1920 : 1080}px;
+            width: 1920px;
+            height: 1080px;
             background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
             font-family: 'Arial', sans-serif;
             overflow: hidden;
@@ -889,23 +786,20 @@ class AIVideoGenerator {
             0%, 100% { transform: translateY(0px); }
             50% { transform: translateY(-20px); }
         }
-        ${graphicStyles()}
-        ${captionStyles(portrait ? '9:16' : '16:9')}
     </style>
 </head>
 <body>
     <div class="particles"></div>
     
-    ${beatSlides ? beatSlides.join('') : `
     <!-- Title Slide -->
     <div class="slide active">
         ${visualAssets[0] ? `<img class="background-image" src="${visualAssets[0]}" /><div class="scrim"></div>` : ''}
         <div class="content">
-            <h1>${escapeHtml(script.title)}</h1>
+            <h1>${script.title}</h1>
         </div>
     </div>
 
-    ${this.generateContentSlides(script, visualAssets).join('')}`}
+    ${this.generateContentSlides(script, visualAssets).join('')}
 
     <!-- Subscribe Slide -->
     <div class="slide">
@@ -958,7 +852,7 @@ class AIVideoGenerator {
         <div class="slide">
             ${visualAssets[assetIndex] ? `<img class="background-image" src="${visualAssets[assetIndex]}" /><div class="scrim"></div>` : ''}
             <div class="content">
-                <h2>${escapeHtml(section.title)}</h2>
+                <h2>${section.title}</h2>
                 ${this.formatSectionContent(section)}
             </div>
         </div>`);
@@ -971,13 +865,13 @@ class AIVideoGenerator {
   formatSectionContent(section) {
     if (section.items && Array.isArray(section.items)) {
       return section.items.slice(0, 3).map(item => 
-        `<p>${escapeHtml(item.number)}. ${escapeHtml(item.title)}</p>`
+        `<p>${item.number}. ${item.title}</p>`
       ).join('');
     }
     
     if (section.steps && Array.isArray(section.steps)) {
       return section.steps.slice(0, 3).map(step => 
-        `<p>${escapeHtml(step.title)}</p>`
+        `<p>${step.title}</p>`
       ).join('');
     }
     
@@ -986,12 +880,12 @@ class AIVideoGenerator {
       return section.content
         .filter(line => typeof line === 'string' && line.trim())
         .slice(0, 3)
-        .map(line => `<p>${escapeHtml(line.slice(0, 120))}${line.length > 120 ? '...' : ''}</p>`)
+        .map(line => `<p>${line.slice(0, 120)}${line.length > 120 ? '...' : ''}</p>`)
         .join('');
     }
 
     if (typeof section.content === 'string') {
-      return `<p>${escapeHtml(section.content.slice(0, 200))}${section.content.length > 200 ? '...' : ''}</p>`;
+      return `<p>${section.content.slice(0, 200)}${section.content.length > 200 ? '...' : ''}</p>`;
     }
 
     return '';
