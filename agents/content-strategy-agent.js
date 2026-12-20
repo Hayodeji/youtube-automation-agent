@@ -1,13 +1,8 @@
 const { Logger } = require('../utils/logger');
 const { AITextService } = require('../utils/ai-text-service');
-const {
-  scoreTopic,
-  rankTopics,
-  assertTopicReadyForPackaging
-} = require('../utils/editorial/topic-validation');
 
 class ContentStrategyAgent {
-  constructor(db, credentials, options = {}) {
+  constructor(db, credentials) {
     this.db = db;
     this.credentials = credentials;
     this.logger = new Logger('ContentStrategy');
@@ -15,56 +10,6 @@ class ContentStrategyAgent {
     this.competitorData = [];
     this.contentCalendar = [];
     this.aiTextService = new AITextService(credentials?.credentials || credentials || {});
-    // Injectable competitor-evidence provider for topic validation
-    // (step 9): a function(candidate) => evidence[] (sync or async), or an
-    // object with getEvidence/fetchEvidence. Tests inject fixtures; no
-    // live scraping happens inside validation itself.
-    this.evidenceProvider = options.evidenceProvider || null;
-    this.topicValidationNow = options.now || null;
-  }
-
-  async fetchTopicEvidence(candidate, provider) {
-    const source = provider || this.evidenceProvider;
-    if (!source) return undefined;
-    if (typeof source === 'function') return source(candidate);
-    if (typeof source.getEvidence === 'function') return source.getEvidence(candidate);
-    if (typeof source.fetchEvidence === 'function') return source.fetchEvidence(candidate);
-    return undefined;
-  }
-
-  /**
-   * Blueprint step 9 / gate G1: validate one candidate topic against
-   * competitor evidence (outlier ratio, demand, saturation, freshness,
-   * angle differentiation, pillar fit). Returns a schema-conforming
-   * topic-validation record with verdict proceed/reframe/short-only/reject.
-   */
-  async validateTopic(candidate, provider) {
-    const evidence = await this.fetchTopicEvidence(candidate, provider);
-    const validation = scoreTopic(candidate, evidence, {
-      now: this.topicValidationNow || undefined
-    });
-    this.logger.info(
-      `Topic validation: ${validation.topicId} verdict=${validation.verdict} `
-      + `total=${validation.scores.total} rank=${validation.rankScore}`
-    );
-    return validation;
-  }
-
-  /** Rank candidates by verdict tier, then saturation-penalised score. */
-  async rankTopics(candidates, provider) {
-    const list = Array.isArray(candidates) ? candidates : [];
-    const evidenceList = [];
-    for (const candidate of list) {
-      evidenceList.push(await this.fetchTopicEvidence(candidate, provider));
-    }
-    return rankTopics(list, evidenceList, {
-      now: this.topicValidationNow || undefined
-    });
-  }
-
-  /** Gate G1 assertion for editorial packaging; throws TOPIC_GATE_BLOCKED. */
-  assertTopicReadyForPackaging(topicValidation) {
-    return assertTopicReadyForPackaging(topicValidation);
   }
 
   async initialize() {
