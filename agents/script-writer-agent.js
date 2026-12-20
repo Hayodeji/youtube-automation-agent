@@ -1,5 +1,14 @@
 const { Logger } = require('../utils/logger');
 const { AITextService } = require('../utils/ai-text-service');
+const {
+  assertPackagingReadyForScript,
+  assertTopicReadyForPackaging,
+  validateStoryboard,
+  findBannedNarration,
+  withCharacterPrompts
+} = require('../utils/editorial');
+
+const SCRIPT_TOKEN_BUDGETS = Object.freeze({ outline: 2500, scenes: 8000 });
 
 class ScriptWriterAgent {
   constructor(db, credentials) {
@@ -107,7 +116,16 @@ class ScriptWriterAgent {
       };
 
       const template = this.templates[strategy.contentType.toLowerCase()] || this.templates.explainer;
-      const aiScript = await this.generateScriptWithAI(strategy, template, learningContext);
+      // Gate G1/G2: editorial runs must start from a validated topic and
+      // locked packaging. Legacy runs supplying neither are unaffected.
+      const lockedTopic = (strategy.topicValidation || strategy.requireTopicValidation)
+        ? assertTopicReadyForPackaging(strategy.topicValidation)
+        : null;
+      if (lockedTopic) strategy.lockedTopic = lockedTopic;
+      const lockedPackaging = (strategy.packaging || strategy.requirePackaging)
+        ? assertPackagingReadyForScript(strategy.packaging)
+        : null;
+      const aiScript = await this.generateScriptWithAI(strategy, template, learningContext, lockedPackaging);
       if (aiScript) {
         aiScript.fullScript = this.formatFullScript(aiScript);
         await this.db.saveScript(aiScript);
@@ -117,7 +135,9 @@ class ScriptWriterAgent {
       
       this.logger.info('Using template script generation with channel persona and learnings');
       // Generate script components
-      const hook = await this.generateHook(strategy, channelProfile, learningContext);
+      const hook = lockedPackaging
+        ? { type: 'packaging-hook', text: lockedPackaging.openingHook.narration, duration: `0:00-0:${String(lockedPackaging.openingHook.seconds).padStart(2, '0')}` }
+        : await this.generateHook(strategy, channelProfile, learningContext);
       const introduction = await this.generateIntroduction(strategy, channelProfile, learningContext);
       const mainContent = await this.generateMainContent(strategy, template, learningContext);
       const conclusion = await this.generateConclusion(strategy, channelProfile, learningContext);
@@ -125,7 +145,8 @@ class ScriptWriterAgent {
 
       // Assemble complete script
       const script = {
-        title: await this.generateTitle(strategy),
+        title: lockedPackaging ? lockedPackaging.title : await this.generateTitle(strategy),
+        packaging: lockedPackaging,
         hook,
         introduction,
         mainContent,
@@ -157,7 +178,143 @@ class ScriptWriterAgent {
     }
   }
 
-  async generateScriptWithAI(strategy, template, learningContext = {}) {
+  async generateEditorialScriptWithAI(strategy, template, lockedPackaging = null) {
+    if (!this.aiTextService.isAvailable()) {
+      this.logger.info('Using template script generation because no AI text provider is configured');
+      return null;
+    }
+
+    const context = [
+      `Topic: ${strategy.topic}`,
+      `Style/content type: ${strategy.contentType}`,
+      `Angle: ${strategy.angle || ''}`,
+      `Target audience: ${strategy.targetAudience || ''}`,
+      `Desired length: ${strategy.requestedLength || process.env.DEFAULT_VIDEO_LENGTH || '8-12 minutes'}`,
+      `Tone: ${template.tone}`,
+      `Pacing: ${template.pacing}`,
+      `Brand voice: ${strategy.brandVoice || 'clear, credible, and engaging'}`,
+      `Channel goal: ${strategy.channelGoal || 'help the viewer understand and act'}`,
+      `Channel constraints: ${strategy.channelConstraints || 'none beyond the factual-safety rules below'}`,
+      `Preferred call to action: ${strategy.callToAction || 'invite the viewer to subscribe'}`,
+      `Keywords: ${(strategy.keywords || []).join(', ')}`,
+      `Research sources: ${JSON.stringify(strategy.researchSources || [])}`,
+      lockedPackaging ? `Locked packaging (do not change): ${JSON.stringify(lockedPackaging)}` : 'No locked packaging supplied; keep the title specific and honest.',
+      'Avoid fabricated statistics, unsupported claims, and fake urgency.',
+      'Never use template greetings, invented credibility, section announcements, or fake-urgency phrases in narration.'
+    ].join('\n');
+
+    try {
+      // Pass 1: retention architecture before any scene narration is written.
+      const outlinePrompt = `You are planning retention for a YouTube explainer.
+Return only valid JSON:
+{
+  "title": "locked or specific honest title under 100 characters",
+  "hook": "opening hook that begins delivering the title promise",
+  "outline": [
+    { "beat": "cold-open|stakes|story|escalation|explanation|payoff|verdict|cta",
+      "purpose": "retention purpose", "openLoop": "question left open", "targetSeconds": 30 }
+  ],
+  "cta": "clear call to action"
+}
+The first 30 seconds must begin delivering the title promise. No generic welcome.
+${context}`;
+      const outlineResponse = await this.aiTextService.generateText(outlinePrompt, {
+        maxTokens: SCRIPT_TOKEN_BUDGETS.outline,
+        temperature: 0.6
+      });
+      const outline = this.parseAIJsonResponse(outlineResponse);
+      if (!Array.isArray(outline.outline) || outline.outline.length === 0) {
+        throw new Error('AI outline response missing outline beats');
+      }
+
+      // Pass 2: scene JSON is the contract for generation, captions and QC.
+      const scenePrompt = `Write the full scene-by-scene script for this outline:
+${JSON.stringify(outline)}
+Return only valid JSON:
+{
+  "title": "same title as outline",
+  "hook": "opening hook narration",
+  "storyboard": {
+    "videoId": "stable slug", "format": "long", "aspectRatio": "16:9",
+    "targetSeconds": 360, "voiceProfileId": "bunnytales-narrator-v1",
+    "characterBibleId": "bunny-host-v1",
+    "scenes": [{
+      "sceneId": "s01", "startSec": 0, "endSec": 12,
+      "narration": "exact spoken narration",
+      "visual": "what the viewer sees",
+      "visualBeats": [{ "atSec": 0, "change": "visual change" }],
+      "onScreenText": "short label",
+      "retentionBeat": "why the viewer keeps watching",
+      "sourceIds": ["source-id"], "claims": ["factual claim supported by sourceIds"]
+    }]
+  },
+  "cta": "clear call to action",
+  "claims": [{ "text": "factual claim", "riskLevel": "standard|high", "sourceUrls": ["exact supplied source URL"] }]
+}
+Rules: one idea per scene; visual change at least every 7 seconds; every factual
+claim needs a sourceId; Shorts need their own hook and payoff. Never use template
+greetings, invented credibility, section announcements, or fake urgency in narration.
+${context}`;
+      const sceneResponse = await this.aiTextService.generateText(scenePrompt, {
+        maxTokens: SCRIPT_TOKEN_BUDGETS.scenes,
+        temperature: 0.7
+      });
+      const parsed = this.parseAIJsonResponse(sceneResponse);
+      const storyboard = this.normalizeStoryboard(parsed, strategy, lockedPackaging);
+      const validation = validateStoryboard(storyboard);
+      if (!validation.valid) {
+        throw new Error(`AI storyboard failed validation: ${validation.errors.join('; ')}`);
+      }
+      const sections = storyboard.scenes.map(scene => ({
+        type: 'scene',
+        sceneId: scene.sceneId,
+        title: scene.onScreenText || scene.retentionBeat,
+        content: [scene.narration],
+        visuals: [scene.visual],
+        visualBeats: scene.visualBeats,
+        onScreenText: scene.onScreenText,
+        retentionBeat: scene.retentionBeat,
+        sourceIds: scene.sourceIds,
+        duration: Math.max(1, Math.round(scene.endSec - scene.startSec))
+      }));
+      const hookText = lockedPackaging?.openingHook?.narration || parsed.hook || outline.hook;
+      if (!hookText || sections.length === 0) throw new Error('AI script response missing required fields');
+      const banned = findBannedNarration(hookText);
+      if (banned.length) throw new Error(`AI hook contains banned narration: ${banned.join(', ')}`);
+
+      this.logger.info(`Using two-pass AI script generation via ${this.aiTextService.providerName}`);
+      return {
+        title: lockedPackaging ? lockedPackaging.title : String(parsed.title || outline.title).slice(0, 100),
+        hook: this.normalizeAIHook(hookText),
+        introduction: { ...(await this.generateIntroduction(strategy)), greeting: '', credibility: '' },
+        mainContent: { sections, totalDuration: this.calculateSectionsDuration(sections) },
+        storyboard,
+        outline: outline.outline,
+        packaging: lockedPackaging,
+        conclusion: await this.generateConclusion(strategy),
+        callToAction: this.normalizeAICTA(parsed.cta || outline.cta, strategy),
+        duration: this.estimateDuration({ sections }),
+        tone: template.tone,
+        pacing: template.pacing,
+        keywords: strategy.keywords || [],
+        claims: this.normalizeAIClaims(parsed.claims, strategy.researchSources || []),
+        metadata: {
+          strategy,
+          generatedAt: new Date().toISOString(),
+          version: '2.0',
+          generationSource: 'ai-two-pass'
+        }
+      };
+    } catch (error) {
+      if (lockedPackaging || strategy.requirePackaging) throw error;
+      this.logger.warn(`AI script generation failed; using template fallback: ${error.message}`);
+      return null;
+    }
+  }
+
+
+  async generateScriptWithAI(strategy, template, learningContext = {}, lockedPackaging = null) {
+    if (lockedPackaging) return this.generateEditorialScriptWithAI(strategy, template, lockedPackaging);
     if (!this.aiTextService.isAvailable()) {
       this.logger.info('Using template script generation because no AI text provider is configured');
       return null;
@@ -400,6 +557,55 @@ Avoid fabricated statistics, unsupported claims, and fake urgency. List every ex
       this.logger.warn(`AI script generation failed; using template fallback: ${error.message}`);
       return null;
     }
+  }
+
+  normalizeStoryboard(parsed, strategy, lockedPackaging = null) {
+    const raw = parsed.storyboard || {};
+    const rawScenes = Array.isArray(raw.scenes) ? raw.scenes
+      : Array.isArray(parsed.scenes) ? parsed.scenes
+      : this.normalizeAISections(parsed.sections, strategy).map(section => ({
+        narration: section.content.join(' '),
+        visual: section.visuals?.join(', ') || `Visual explanation of ${section.title}`,
+        onScreenText: section.title,
+        retentionBeat: 'explanation',
+        duration: section.duration,
+        sourceIds: []
+      }));
+    let cursor = 0;
+    const scenes = rawScenes.slice(0, 80).map((scene, index) => {
+      const duration = Number(scene.duration) || ((Number(scene.endSec) - Number(scene.startSec)) || 12);
+      const startSec = Number.isFinite(Number(scene.startSec)) && scene.startSec !== undefined
+        ? Number(scene.startSec) : cursor;
+      const endSec = Number.isFinite(Number(scene.endSec)) && scene.endSec !== undefined
+        ? Number(scene.endSec) : startSec + duration;
+      cursor = endSec;
+      const visualBeats = Array.isArray(scene.visualBeats) && scene.visualBeats.length
+        ? scene.visualBeats
+        : [{ atSec: startSec, change: 'scene opens' }];
+      return {
+        sceneId: scene.sceneId || `s${String(index + 1).padStart(2, '0')}`,
+        startSec,
+        endSec,
+        narration: String(scene.narration || '').trim(),
+        visual: String(scene.visual || '').trim(),
+        visualBeats,
+        onScreenText: String(scene.onScreenText || scene.title || '').trim(),
+        retentionBeat: String(scene.retentionBeat || 'explanation').trim(),
+        sourceIds: Array.isArray(scene.sourceIds) ? scene.sourceIds.map(String) : [],
+        claims: Array.isArray(scene.claims) ? scene.claims.map(String) : [],
+        status: scene.status || 'planned'
+      };
+    });
+    const format = raw.format || strategy.format || 'long';
+    return withCharacterPrompts({
+      videoId: raw.videoId || lockedPackaging?.topicId || String(strategy.topic || 'video').toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+      format,
+      aspectRatio: raw.aspectRatio || (format === 'short' ? '9:16' : '16:9'),
+      targetSeconds: Number(raw.targetSeconds) || cursor,
+      voiceProfileId: raw.voiceProfileId || 'bunnytales-narrator-v1',
+      characterBibleId: raw.characterBibleId || 'bunny-host-v1',
+      scenes
+    });
   }
 
   parseAIJsonResponse(response) {
@@ -1134,10 +1340,10 @@ Avoid fabricated statistics, unsupported claims, and fake urgency. List every ex
     // Introduction
     if (script.introduction) {
       fullScript += `[${script.introduction.duration}] INTRODUCTION\n`;
-      fullScript += `${script.introduction.greeting}\n`;
+      if (script.introduction.greeting) fullScript += `${script.introduction.greeting}\n`;
       fullScript += `${script.introduction.topicIntro}\n`;
       fullScript += `${script.introduction.valueProposition}\n`;
-      fullScript += `${script.introduction.credibility}\n\n`;
+      if (script.introduction.credibility) fullScript += `${script.introduction.credibility}\n`;
     }
     
     // Main Content
@@ -1226,4 +1432,4 @@ Avoid fabricated statistics, unsupported claims, and fake urgency. List every ex
   }
 }
 
-module.exports = { ScriptWriterAgent };
+module.exports = { ScriptWriterAgent, SCRIPT_TOKEN_BUDGETS };

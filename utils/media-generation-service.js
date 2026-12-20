@@ -36,6 +36,33 @@ class MediaGenerationService {
   listProviders() { return this.registry.list(); }
 
   buildScenePlan(script = {}, visualAssets = [], settings = {}) {
+    const clipDuration = Number(settings.clipDuration || 8);
+    const maxScenes = Math.max(0, Math.floor(Number(settings.maxGeneratedSeconds || 0) / clipDuration));
+
+    // Editorial storyboard: planned visual beats travel with each scene so
+    // generated clips follow the beat plan instead of one static image.
+    if (script.storyboard?.scenes?.length) {
+      const { planStoryboardVisuals } = require('./editorial/visual-planner');
+      const { storyboard } = planStoryboardVisuals(script.storyboard);
+      return storyboard.scenes.slice(0, maxScenes).map((scene, index) => {
+        const beats = scene.visualBeats
+          .map(beat => `at ${beat.atSec}s: ${beat.change}`)
+          .join('; ');
+        return {
+          label: scene.onScreenText || scene.sceneId,
+          sceneId: scene.sceneId,
+          prompt: `${scene.generationPrompt || scene.visual}. Visual beats: ${beats}. ` +
+            'Cinematic explanatory B-roll, natural motion, coherent lighting, no captions or on-screen text.',
+          visualBeats: scene.visualBeats,
+          graphicTemplates: scene.visualBeats.filter(beat => beat.template).map(beat => beat.template),
+          index,
+          duration: clipDuration,
+          firstFrame: visualAssets[index % Math.max(1, visualAssets.length)] || null,
+          referenceImages: []
+        };
+      });
+    }
+
     const prompts = [];
     if (script.hook?.text || script.title) {
       prompts.push({
@@ -56,8 +83,6 @@ class MediaGenerationService {
       prompts.push({ label: 'Conclusion', prompt: `${script.conclusion.finalThought}. Memorable cinematic closing shot, no captions or on-screen text.` });
     }
 
-    const clipDuration = Number(settings.clipDuration || 8);
-    const maxScenes = Math.max(0, Math.floor(Number(settings.maxGeneratedSeconds || 0) / clipDuration));
     return prompts.slice(0, maxScenes).map((scene, index) => ({
       ...scene,
       index,
