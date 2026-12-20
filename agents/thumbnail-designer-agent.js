@@ -149,19 +149,18 @@ class ThumbnailDesignerAgent {
   }
 
   generateSecondaryText(script) {
-    if (script.metadata && script.metadata.strategy) {
-      const strategy = script.metadata.strategy;
-      
-      if (strategy.contentType === 'Tutorial') {
-        return 'STEP BY STEP';
-      } else if (strategy.contentType === 'List') {
-        return 'YOU WON\'T BELIEVE #1';
-      } else if (strategy.contentType === 'Review') {
-        return 'HONEST REVIEW';
-      }
-    }
-    
-    return 'MUST WATCH';
+    // Locked packaging wins. Generic clickbait fallbacks are removed:
+    // thumbnail text must be a specific 2-4 word promise, not MUST WATCH.
+    const locked = script.packaging?.thumbnailText ||
+      script.metadata?.strategy?.packaging?.thumbnails?.find(
+        item => item.id === script.metadata.strategy.packaging.selected?.thumbnailId
+      )?.text;
+    if (locked) return locked.toUpperCase();
+    const contentType = script.metadata?.strategy?.contentType;
+    if (contentType === 'Tutorial') return 'STEP BY STEP';
+    if (contentType === 'List') return 'TOP PICKS';
+    if (contentType === 'Review') return 'HONEST REVIEW';
+    return 'SEE WHY';
   }
 
   selectComposition() {

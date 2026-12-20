@@ -4,6 +4,15 @@ const fsSync = require('fs');
 const path = require('path');
 const { Logger } = require('../utils/logger');
 const { assertValidYouTubeMetadata } = require('../utils/youtube-metadata-validator');
+const { assertQcPublishable } = require('../utils/editorial/qc-gate');
+const {
+  buildPublishPackage,
+  assertPublishApproved
+} = require('../utils/editorial/publish-package');
+const {
+  createOutcomeRecord,
+  markPublished
+} = require('../utils/editorial/learning-loop');
 
 class PublishingSchedulingAgent {
   constructor(db, credentials) {
@@ -42,6 +51,45 @@ class PublishingSchedulingAgent {
     }
   }
 
+  /**
+   * Blueprint step 10 / gate G5: editorial productions (locked packaging +
+   * storyboard + QC report) get a publish package + learning record.
+   * Legacy productions return null and keep the old flow untouched.
+   */
+  buildEditorialPublishPackage(productionData) {
+    if (productionData.publishPackage) return productionData.publishPackage;
+    const packaging = productionData.packaging ||
+      productionData.script?.packaging || null;
+    const storyboard = productionData.script?.storyboard || null;
+    const qcReport = productionData.assets?.qcReport || productionData.qcReport || null;
+    if (!packaging || !storyboard?.scenes?.length || !qcReport) return null;
+    return buildPublishPackage({
+      packaging,
+      storyboard,
+      shortStoryboard: productionData.shortStoryboard ||
+        productionData.script?.shortStoryboard || null,
+      qcReport,
+      shortQcReport: productionData.shortQcReport || null,
+      topicValidation: productionData.topicValidation ||
+        productionData.script?.topicValidation || null,
+      seo: productionData.seo || null,
+      durationSec: productionData.assets?.finalVideo?.durationSec || null,
+      thumbnailPath: productionData.assets?.thumbnail?.path || null,
+      shortThumbnailPath: productionData.assets?.shortThumbnail?.path || null,
+      captions: productionData.assets?.captions || null,
+      settings: {
+        privacyStatus: productionData.privacyStatus || undefined,
+        publishAt: productionData.scheduledPublishTime || null,
+        containsSyntheticMedia: productionData.containsSyntheticMedia
+      },
+      approval: {
+        ibrahimApproved: productionData.ibrahimApproved === true ||
+          productionData.approval?.ibrahimApproved === true,
+        approvedAt: productionData.approval?.approvedAt || null
+      }
+    });
+  }
+
   async scheduleContent(productionData) {
     try {
       const finalVideo = productionData.assets?.finalVideo;
@@ -53,6 +101,31 @@ class PublishingSchedulingAgent {
         this.logger.warn(`Not scheduling ${productionData.id}: narration is missing. Regenerate narration or explicitly confirm an intentional silent video.`);
         return null;
       }
+      // Blueprint step 8 / gate G5: editorial drafts that failed QC are
+      // never scheduled. Legacy productions carry no QC report.
+      try {
+        assertQcPublishable(productionData.assets?.qcReport || productionData.qcReport || null);
+      } catch (error) {
+        this.logger.warn(`Not scheduling ${productionData.id}: ${error.message}`);
+        return null;
+      }
+      // Gate G5 package: refused packages (QC/chapters/lock) never schedule.
+      let publishPackage = null;
+      try {
+        publishPackage = this.buildEditorialPublishPackage(productionData);
+      } catch (error) {
+        this.logger.warn(`Not scheduling ${productionData.id}: ${error.message}`);
+        return null;
+      }
+      const learningRecord = publishPackage ? createOutcomeRecord({
+        topicValidation: productionData.topicValidation ||
+          productionData.script?.topicValidation || null,
+        packaging: productionData.packaging ||
+          productionData.script?.packaging || null,
+        publishPackage,
+        qcReport: productionData.assets?.qcReport || productionData.qcReport || null,
+        publishedAt: productionData.scheduledPublishTime || null
+      }) : null;
 
       this.logger.info(`Scheduling content: ${productionData.id}`);
       const existing = await this.db.getLatestScheduleEntry?.(productionData.id);
@@ -67,18 +140,33 @@ class PublishingSchedulingAgent {
 
       const scheduleEntry = {
         productionId: productionData.id,
-        title: productionData.script.title,
+        // Locked packaging title wins; SEO never rewrites it at publish.
+        title: publishPackage?.long?.title || productionData.script.title,
         publishTime: productionData.scheduledPublishTime,
         status: 'scheduled',
         priority: productionData.priority,
         metadata: {
-          seo: productionData.seo,
+          seo: publishPackage ? {
+            ...(productionData.seo || {}),
+            title: publishPackage.long.title,
+            description: publishPackage.long.description,
+            tags: publishPackage.tags
+          } : productionData.seo,
+          publishPackage,
+          learningRecord,
           thumbnail: productionData.assets.thumbnail,
           video: productionData.assets.finalVideo,
           audio: productionData.assets.audio,
           captions: productionData.assets.captions,
-          privacyStatus: productionData.privacyStatus || process.env.DEFAULT_PRIVACY_STATUS || 'private',
-          containsSyntheticMedia: productionData.containsSyntheticMedia === true,
+          qcReport: productionData.assets.qcReport || null,
+          contactSheet: productionData.assets.contactSheet
+            ? { path: productionData.assets.contactSheet.path } : null,
+          repairPlan: productionData.assets.repairPlan || [],
+          privacyStatus: publishPackage?.settings?.privacyStatus ||
+            productionData.privacyStatus || process.env.DEFAULT_PRIVACY_STATUS || 'private',
+          containsSyntheticMedia: publishPackage
+            ? publishPackage.settings.containsSyntheticMedia === true
+            : productionData.containsSyntheticMedia === true,
           contentType: productionData.contentType || 'long_form',
           sourceProductionId: productionData.sourceProductionId || productionData.id,
           shortClipId: productionData.shortClipId || null
@@ -141,6 +229,16 @@ class PublishingSchedulingAgent {
         error.code = 'NARRATION_REQUIRED';
         throw error;
       }
+      // Gate G5: a QC-failed editorial draft can never publish, even if it
+      // was scheduled before the report existed.
+      assertQcPublishable(
+        scheduleEntry.metadata?.qcReport || productionBundle?.assets?.qcReport || null);
+      // Gate G5 approval: editorial packages never auto-publish; Ibrahim's
+      // flag must be explicitly set. Legacy entries carry no package.
+      assertPublishApproved(
+        scheduleEntry.metadata?.publishPackage || null,
+        { ibrahimApproved: options.ibrahimApproved === true ||
+            scheduleEntry.ibrahimApproved === true });
       if (scheduleEntry.youtubeId) {
         return this.reconcileUploadedVideo(scheduleEntry);
       }
@@ -179,6 +277,11 @@ class PublishingSchedulingAgent {
       // Update database
       scheduleEntry.status = 'published';
       scheduleEntry.publishedAt = new Date().toISOString();
+      if (scheduleEntry.metadata?.learningRecord) {
+        scheduleEntry.metadata.learningRecord = markPublished(
+          { ...scheduleEntry.metadata.learningRecord, videoId: uploadResult.id },
+          scheduleEntry.publishedAt);
+      }
       scheduleEntry.youtubeId = uploadResult.id;
       scheduleEntry.youtubeUrl = `https://www.youtube.com/watch?v=${uploadResult.id}`;
       
@@ -438,7 +541,8 @@ class PublishingSchedulingAgent {
         await this.publishContent(entry.productionId);
         this.logger.info(`Auto-published: ${entry.title}`);
       } catch (error) {
-        if (error.code === 'READINESS_BLOCKED') {
+        if (error.code === 'READINESS_BLOCKED' || error.code === 'APPROVAL_REQUIRED') {
+          // Awaiting Ibrahim's G5 approval is not a failure; stay scheduled.
           this.logger.warn(error.message);
           continue;
         }
