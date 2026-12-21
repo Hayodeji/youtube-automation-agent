@@ -1362,3 +1362,69 @@ test('review summary math and lessons from recorded metrics', async () => {
   assert.deepEqual(record.lessons, summary.lessons);
   assert.deepEqual(dueReviews([record], '2027-01-01T00:00:00Z'), []);
 });
+
+test('preferredTitle survives job validation, script, SEO and thumbnail lock', async () => {
+  const { YouTubeAutomationAgent } = require('../index');
+  const agent = Object.create(YouTubeAutomationAgent.prototype);
+  const lockedTitle = 'How Scientists Decoded a 2,000-Year-Old Machine';
+  const validation = agent.validateGenerateRequestBody({
+    topic: 'Antikythera mechanism',
+    style: 'explainer',
+    length: 'medium',
+    strategyContext: {
+      preferredTitle: lockedTitle,
+      thumbnailText: 'MISSING PARTS',
+      packaging: clone(fixture.packaging),
+      researchSources: [{ title: 'Source', url: 'https://example.com' }],
+      researchBrief: 'Evidence brief'
+    }
+  });
+  assert.equal(validation.valid, true);
+  assert.equal(validation.value.strategyContext.preferredTitle, lockedTitle);
+  assert.equal(validation.value.strategyContext.thumbnailText, 'MISSING PARTS');
+  assert.equal(validation.value.strategyContext.packaging.selected.title, fixture.packaging.selected.title);
+  assert.equal(validation.value.strategyContext.researchSources.length, 1);
+
+  const strategy = {
+    topic: 'Antikythera mechanism',
+    contentType: 'Explainer',
+    targetAudience: 'adults',
+    keywords: ['Antikythera'],
+    angle: 'decoding the mechanism',
+    preferredTitle: lockedTitle,
+    thumbnailText: 'MISSING PARTS'
+  };
+  const writer = new ScriptWriterAgent({
+    getChannelProfile: async () => ({}),
+    listLearningRecommendations: async () => [],
+    listPerformanceSnapshots: async () => [],
+    listRetentionSnapshots: async () => [],
+    saveScript: async () => {}
+  }, {});
+  const script = await writer.generateScript(clone(strategy));
+  assert.equal(script.title, lockedTitle);
+
+  const seo = new SEOOptimizerAgent({ saveSEOData: async () => {} }, {});
+  const seoData = await seo.optimize(
+    { title: 'What Secret Lies Inside the 2,000-Year-Old Greek Computer?', hook: { text: 'hook' }, mainContent: { sections: [] } },
+    clone(strategy)
+  );
+  assert.equal(seoData.title, lockedTitle);
+  assert.ok(seoData.description);
+  assert.ok(Array.isArray(seoData.tags));
+
+  const designer = new ThumbnailDesignerAgent({}, {});
+  assert.equal(
+    designer.generateSecondaryText({ metadata: { strategy: clone(strategy) } }, true),
+    'MISSING PARTS'
+  );
+});
+
+test('legacy SEO titling still works without a preferred title', async () => {
+  const seo = new SEOOptimizerAgent({ saveSEOData: async () => {} }, {});
+  const seoData = await seo.optimize(
+    { title: 'can hot water freeze faster?', hook: { text: 'hook' }, mainContent: { sections: [] } },
+    { topic: 'Mpemba effect', contentType: 'Explainer', keywords: ['Mpemba'], targetAudience: 'adults', angle: 'hot versus cold' }
+  );
+  assert.equal(seoData.title, 'Can Hot Water Freeze Faster?');
+});

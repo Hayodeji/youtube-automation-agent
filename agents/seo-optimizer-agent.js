@@ -57,8 +57,9 @@ class SEOOptimizerAgent {
       // Generate end screen elements
       const endScreen = await this.generateEndScreenStrategy();
       
-      if (strategy?.preferredTitle) {
-        title = String(strategy.preferredTitle).trim().slice(0, 100);
+      const lockedTitle = strategy?.preferredTitle || strategy?.packaging?.selected?.title;
+      if (lockedTitle) {
+        title = String(lockedTitle).trim().slice(0, 100);
       }
 
       // Append verified research source citations cleanly when absent
