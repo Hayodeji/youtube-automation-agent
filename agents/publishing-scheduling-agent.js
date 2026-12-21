@@ -145,7 +145,7 @@ class PublishingSchedulingAgent {
       const scheduleEntry = {
         productionId: productionData.id,
         // Locked packaging title wins; SEO never rewrites it at publish.
-        title: publishPackage?.long?.title || productionData.script.title,
+        title: publishPackage?.long?.title || productionData.strategy?.preferredTitle || productionData.strategy?.packaging?.selected?.title || productionData.script.title,
         publishTime: productionData.scheduledPublishTime,
         status: 'scheduled',
         priority: productionData.priority,

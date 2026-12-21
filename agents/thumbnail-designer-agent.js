@@ -160,6 +160,8 @@ class ThumbnailDesignerAgent {
   generateSecondaryText(script, isBunnyTales = false) {
     // Locked packaging wins (editorial step 3).
     const locked = script.packaging?.thumbnailText ||
+      script.metadata?.strategy?.thumbnailText ||
+      script.metadata?.strategy?.preferredThumbnailText ||
       script.metadata?.strategy?.packaging?.thumbnails?.find(
         item => item.id === script.metadata.strategy.packaging.selected?.thumbnailId
       )?.text;
