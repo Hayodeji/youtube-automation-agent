@@ -62,7 +62,7 @@ function buildMotionSceneHtml(spec = {}, options = {}) {
     accent: String(spec.accent || '#D91B22'),
     points: Array.isArray(spec.points) && spec.points.length ? spec.points : [0.12, 0.22, 0.45, 0.34, 0.78, 0.94],
     nodes: Array.isArray(spec.nodes) && spec.nodes.length ? spec.nodes : ['Origin', 'Shift', 'Breakthrough', 'Scale'],
-    glyph: String(spec.glyph || 'bottle')
+    glyph: String(spec.glyph || (/bottle|soda|cola|drink|tonic/i.test(`${rawTitle} ${spec.subtitle || ''} ${spec.rightValue || ''} ${spec.metricLabel || ''}`) ? 'bottle' : 'mechanism'))
   });
 
   return `<!doctype html>
@@ -625,34 +625,91 @@ function renderTemplate(t) {
       border: 'rgba(56, 189, 248, 0.25)'
     });
     const drawU = easeOutCubic((t - 0.15) / (DUR * 0.65));
-    const cx = areaX + areaW * 0.46;
+    const cx = areaX + areaW * 0.44;
     const cy = areaY + areaH * 0.51;
-    const bottlePath = new Path2D('M -24 -195 L 24 -195 L 30 -105 C 62 -56 72 -4 54 62 C 40 116 52 192 60 250 C 62 270 38 278 0 278 C -38 278 -62 270 -60 250 C -52 192 -40 116 -54 62 C -72 -4 -62 -56 -30 -105 Z');
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.scale(IS_PORTRAIT ? 1.35 : 1.08, IS_PORTRAIT ? 1.35 : 1.08);
-    ctx.globalAlpha = easeOutCubic((drawU - 0.45) / 0.5);
-    ctx.fillStyle = accent + '2E';
-    ctx.fill(bottlePath);
-    ctx.globalAlpha = 1;
-    ctx.shadowColor = '#38BDF8';
-    ctx.shadowBlur = 16;
-    ctx.strokeStyle = '#F8FAFC';
-    ctx.lineWidth = 6;
-    ctx.lineJoin = 'round';
-    ctx.setLineDash([1400]);
-    ctx.lineDashOffset = 1400 * (1 - drawU);
-    ctx.stroke(bottlePath);
-    if (drawU > 0.55) {
-      ctx.globalAlpha = easeOutCubic((drawU - 0.55) / 0.45);
-      ctx.setLineDash([]);
-      ctx.lineWidth = 4;
-      ctx.strokeStyle = accent;
-      for (const fx of [-22, 0, 22]) {
-        ctx.beginPath(); ctx.moveTo(fx, -78); ctx.lineTo(fx * 1.1, 245); ctx.stroke();
+    if (SPEC.glyph === 'bottle') {
+      const bottlePath = new Path2D('M -24 -195 L 24 -195 L 30 -105 C 62 -56 72 -4 54 62 C 40 116 52 192 60 250 C 62 270 38 278 0 278 C -38 278 -62 270 -60 250 C -52 192 -40 116 -54 62 C -72 -4 -62 -56 -30 -105 Z');
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(IS_PORTRAIT ? 1.35 : 1.08, IS_PORTRAIT ? 1.35 : 1.08);
+      ctx.globalAlpha = easeOutCubic((drawU - 0.45) / 0.5);
+      ctx.fillStyle = accent + '2E';
+      ctx.fill(bottlePath);
+      ctx.globalAlpha = 1;
+      ctx.shadowColor = '#38BDF8';
+      ctx.shadowBlur = 16;
+      ctx.strokeStyle = '#F8FAFC';
+      ctx.lineWidth = 6;
+      ctx.lineJoin = 'round';
+      ctx.setLineDash([1400]);
+      ctx.lineDashOffset = 1400 * (1 - drawU);
+      ctx.stroke(bottlePath);
+      if (drawU > 0.55) {
+        ctx.globalAlpha = easeOutCubic((drawU - 0.55) / 0.45);
+        ctx.setLineDash([]);
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = accent;
+        for (const fx of [-22, 0, 22]) {
+          ctx.beginPath(); ctx.moveTo(fx, -78); ctx.lineTo(fx * 1.1, 245); ctx.stroke();
+        }
       }
+      ctx.restore();
+    } else {
+      // Precision mechanical gearwheel + astrolabe dial blueprint for non-bottle subjects
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.scale(IS_PORTRAIT ? 1.25 : 1.05, IS_PORTRAIT ? 1.25 : 1.05);
+      ctx.rotate(drawU * 0.28);
+      const outerR = 175;
+      const rootR = 148;
+      const innerR = 104;
+      const teeth = 16;
+      ctx.beginPath();
+      for (let i = 0; i < teeth; i++) {
+        const a0 = (i / teeth) * Math.PI * 2;
+        const a1 = ((i + 0.22) / teeth) * Math.PI * 2;
+        const a2 = ((i + 0.52) / teeth) * Math.PI * 2;
+        const a3 = ((i + 0.74) / teeth) * Math.PI * 2;
+        if (i === 0) ctx.moveTo(Math.cos(a0) * rootR, Math.sin(a0) * rootR);
+        else ctx.lineTo(Math.cos(a0) * rootR, Math.sin(a0) * rootR);
+        ctx.lineTo(Math.cos(a1) * outerR, Math.sin(a1) * outerR);
+        ctx.lineTo(Math.cos(a2) * outerR, Math.sin(a2) * outerR);
+        ctx.lineTo(Math.cos(a3) * rootR, Math.sin(a3) * rootR);
+      }
+      ctx.closePath();
+      ctx.globalAlpha = easeOutCubic((drawU - 0.35) / 0.55);
+      ctx.fillStyle = accent + '24';
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.shadowColor = '#38BDF8';
+      ctx.shadowBlur = 16;
+      ctx.strokeStyle = '#F8FAFC';
+      ctx.lineWidth = 5;
+      ctx.lineJoin = 'round';
+      ctx.setLineDash([1600]);
+      ctx.lineDashOffset = 1600 * (1 - drawU);
+      ctx.stroke();
+
+      if (drawU > 0.35) {
+        const spokeA = easeOutCubic((drawU - 0.35) / 0.55);
+        ctx.globalAlpha = spokeA;
+        ctx.setLineDash([]);
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = '#38BDF8';
+        ctx.beginPath(); ctx.arc(0, 0, innerR, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath(); ctx.arc(0, 0, 42, 0, Math.PI * 2); ctx.stroke();
+        for (let s = 0; s < 4; s++) {
+          const sa = (s / 4) * Math.PI * 2;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(sa) * 42, Math.sin(sa) * 42);
+          ctx.lineTo(Math.cos(sa) * innerR, Math.sin(sa) * innerR);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = accent;
+        ctx.beginPath(); ctx.arc(0, 0, 18, 0, Math.PI * 2); ctx.stroke();
+      }
+      ctx.restore();
     }
-    ctx.restore();
 
     if (SPEC.metricLabel && drawU > 0.6) {
       const a = easeOutCubic((drawU - 0.6) / 0.35);
@@ -660,11 +717,11 @@ function renderTemplate(t) {
       ctx.globalAlpha = a;
       ctx.strokeStyle = '#38BDF8';
       ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.moveTo(cx + 80, cy - 24); ctx.lineTo(cx + 195, cy - 92); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx + 125, cy - 34); ctx.lineTo(cx + 215, cy - 92); ctx.stroke();
       const callStr = String(SPEC.metricLabel);
       const cw = Math.min(340, Math.max(190, callStr.length * 18 + 44));
-      drawGlassPanel(cx + 195, cy - 122, cw, 56, { radius: 14, fill: '#0F172A', border: '#38BDF8' });
-      drawRegisteredText(callStr, cx + 195 + cw * 0.5, cy - 84, {
+      drawGlassPanel(cx + 215, cy - 122, cw, 56, { radius: 14, fill: '#0F172A', border: '#38BDF8' });
+      drawRegisteredText(callStr, cx + 215 + cw * 0.5, cy - 84, {
         font: '800 28px "Liberation Sans", "DejaVu Sans", system-ui, sans-serif',
         color: '#FFFFFF',
         align: 'center',

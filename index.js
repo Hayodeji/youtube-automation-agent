@@ -299,7 +299,19 @@ class YouTubeAutomationAgent {
       if (typeof body.strategyContext !== 'object' || Array.isArray(body.strategyContext)) {
         return { valid: false, status: 400, error: 'strategyContext must be an object' };
       }
-      const limits = { angle: 500, rationale: 1000, audience: 500, objective: 1000, valueProposition: 1000, constraints: 2000, pillar: 100 };
+      const limits = {
+        angle: 500,
+        rationale: 1000,
+        audience: 500,
+        objective: 1000,
+        valueProposition: 1000,
+        constraints: 2000,
+        pillar: 100,
+        preferredTitle: 140,
+        preferredThumbnailText: 60,
+        preferredThumbnailSecondaryText: 60,
+        researchBrief: 4000
+      };
       value.strategyContext = {};
       for (const [key, max] of Object.entries(limits)) {
         if (body.strategyContext[key] === undefined || body.strategyContext[key] === null) continue;
@@ -307,6 +319,12 @@ class YouTubeAutomationAgent {
           return { valid: false, status: 400, error: `strategyContext.${key} must be a string of ${max} characters or less` };
         }
         value.strategyContext[key] = body.strategyContext[key].trim();
+      }
+      if (body.strategyContext.researchSources !== undefined && body.strategyContext.researchSources !== null) {
+        if (!Array.isArray(body.strategyContext.researchSources)) {
+          return { valid: false, status: 400, error: 'strategyContext.researchSources must be an array' };
+        }
+        value.strategyContext.researchSources = body.strategyContext.researchSources.slice(0, 20);
       }
     }
 
@@ -1541,6 +1559,12 @@ class YouTubeAutomationAgent {
       generated.requestedLength = lengthLabels[length] || lengthLabels.medium;
       if (strategyContext.preferredTitle) {
         generated.preferredTitle = String(strategyContext.preferredTitle).trim().slice(0, 100);
+      }
+      if (strategyContext.preferredThumbnailText) {
+        generated.preferredThumbnailText = String(strategyContext.preferredThumbnailText).trim().slice(0, 60);
+      }
+      if (strategyContext.preferredThumbnailSecondaryText) {
+        generated.preferredThumbnailSecondaryText = String(strategyContext.preferredThumbnailSecondaryText).trim().slice(0, 60);
       }
       generated.angle = strategyContext.angle || generated.angle;
       generated.planRationale = strategyContext.rationale || null;

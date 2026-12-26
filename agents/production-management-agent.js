@@ -6,6 +6,7 @@ const { SceneRepairService, scriptScenes } = require('../utils/scene-repair-serv
 const { VisualGroundingService } = require('../utils/visual-grounding-service');
 const { MotionSceneRenderer, VALID_SCENE_TEMPLATES } = require('../utils/motion-scene-renderer');
 const { ParallaxService } = require('../utils/parallax-service');
+const { ThumbnailDesignerAgent } = require('./thumbnail-designer-agent');
 const { runFFmpeg, getMediaDuration } = require('../utils/ffmpeg');
 const { planScriptVisuals } = require('../utils/editorial/visual-planner');
 const { assertStoryboardVoiceLock } = require('../utils/editorial/voice-profile');
@@ -339,11 +340,27 @@ class ProductionManagementAgent {
       // generateThumbnail returns a simulated placeholder instead of throwing when
       // no image provider works; the designer's real image beats that placeholder.
       if (!aiThumbnail.simulated) {
+        let finalPath = aiThumbnail.path;
+        let finalDimensions = aiThumbnail.dimensions;
+        let finalSize = aiThumbnail.fileSize;
+        if (thumbnail?.concept?.primaryText) {
+          try {
+            const designer = new ThumbnailDesignerAgent(this.db, this.credentials);
+            const overlaid = await designer.addTextOverlay(aiThumbnail.path, thumbnail.concept, 'ai');
+            const optimized = await designer.optimizeForYouTube(overlaid, 'ai');
+            finalPath = optimized;
+            finalDimensions = { width: 1280, height: 720 };
+            finalSize = await designer.getFileSize(optimized);
+          } catch (overlayErr) {
+            this.logger.warn(`Thumbnail text overlay skipped on AI image: ${overlayErr.message}`);
+          }
+        }
         return {
-          path: aiThumbnail.path,
-          originalPath: thumbnail.path,
-          dimensions: aiThumbnail.dimensions,
-          fileSize: aiThumbnail.fileSize,
+          path: finalPath,
+          originalPath: aiThumbnail.path,
+          concept: thumbnail?.concept || null,
+          dimensions: finalDimensions,
+          fileSize: finalSize,
           generatedWith: 'AI'
         };
       }

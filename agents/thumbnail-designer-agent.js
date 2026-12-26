@@ -145,6 +145,10 @@ class ThumbnailDesignerAgent {
   }
 
   extractPrimaryText(title = '', script = {}) {
+    const preferred = script?.metadata?.strategy?.preferredThumbnailText || script?.preferredThumbnailText;
+    if (preferred && String(preferred).trim()) {
+      return String(preferred).trim().toUpperCase().slice(0, 22);
+    }
     const clean = String(title || '').replace(/[^\w\s$€£¥%()-]/g, ' ').replace(/\s+/g, ' ').trim();
     const dollarMatch = `${clean} ${script?.hook?.text || ''}`.match(/\$\d[\d,.]*/);
     if (dollarMatch) return `THE ${dollarMatch[0]} TRICK`;
@@ -164,6 +168,10 @@ class ThumbnailDesignerAgent {
         item => item.id === script.metadata.strategy.packaging.selected?.thumbnailId
       )?.text;
     if (locked) return locked.toUpperCase();
+    const preferredSecondary = script?.metadata?.strategy?.preferredThumbnailSecondaryText ?? script?.preferredThumbnailSecondaryText;
+    if (typeof preferredSecondary === 'string' && preferredSecondary.trim()) {
+      return preferredSecondary.trim().toUpperCase().slice(0, 26);
+    }
     if (isBunnyTales) {
       const title = String(script?.title || '');
       const hook = String(script?.hook?.text || '');

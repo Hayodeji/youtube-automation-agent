@@ -498,14 +498,14 @@ class AIVideoGenerator {
       ? { prompt, steps: 6 }
       : { prompt, num_steps: 6, width: isVertical ? 768 : 1344, height: isVertical ? 1344 : 768 };
 
-    const minCfGapMs = Number(process.env.CLOUDFLARE_IMAGE_MIN_INTERVAL_MS ?? 900);
+    const minCfGapMs = Number(process.env.CLOUDFLARE_IMAGE_MIN_INTERVAL_MS ?? 2000);
     const cfElapsed = Date.now() - (this.lastCloudflareImageAt || 0);
     if (this.lastCloudflareImageAt > 0 && minCfGapMs > 0 && cfElapsed < minCfGapMs) {
       await new Promise(resolve => setTimeout(resolve, minCfGapMs - cfElapsed));
     }
 
     let response;
-    const backoffMs = [4000, 9000, 16000];
+    const backoffMs = [5000, 15000, 30000, 50000];
     for (let cfAttempt = 0; cfAttempt <= backoffMs.length; cfAttempt++) {
       try {
         this.lastCloudflareImageAt = Date.now();
@@ -524,9 +524,15 @@ class AIVideoGenerator {
         break;
       } catch (cfErr) {
         const status = cfErr?.response?.status;
-        if (cfAttempt < backoffMs.length && status === 429) {
-          const waitMs = backoffMs[cfAttempt];
-          this.logger.warn(`Cloudflare image rate-limited (429); retrying in ${Math.round(waitMs / 1000)}s (attempt ${cfAttempt + 1}/${backoffMs.length})...`);
+        const transientCode = ['ETIMEDOUT', 'ECONNRESET', 'ECONNABORTED', 'EAI_AGAIN'].includes(cfErr?.code);
+        const retryable = status === 429 || (status >= 500 && status < 600) || transientCode;
+        if (cfAttempt < backoffMs.length && retryable) {
+          const retryAfterSec = Number(cfErr?.response?.headers?.['retry-after']);
+          const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(90000, Math.max(backoffMs[cfAttempt], retryAfterSec * 1000))
+            : backoffMs[cfAttempt];
+          const reason = status ? `HTTP ${status}` : (cfErr?.code || 'network error');
+          this.logger.warn(`Cloudflare image error (${reason}); waiting ${Math.round(waitMs / 1000)}s for reset (attempt ${cfAttempt + 1}/${backoffMs.length})...`);
           await new Promise(resolve => setTimeout(resolve, waitMs));
           continue;
         }
