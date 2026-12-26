@@ -145,7 +145,10 @@ class ThumbnailDesignerAgent {
   }
 
   extractPrimaryText(title = '', script = {}) {
-    const preferred = script?.metadata?.strategy?.preferredThumbnailText || script?.preferredThumbnailText;
+    const preferred = script?.metadata?.strategy?.preferredThumbnailText ||
+      script?.metadata?.strategy?.thumbnailText ||
+      script?.preferredThumbnailText ||
+      script?.thumbnailText;
     if (preferred && String(preferred).trim()) {
       return String(preferred).trim().toUpperCase().slice(0, 22);
     }
@@ -162,16 +165,18 @@ class ThumbnailDesignerAgent {
   }
 
   generateSecondaryText(script, isBunnyTales = false) {
-    // Locked packaging wins (editorial step 3).
-    const locked = script.packaging?.thumbnailText ||
-      script.metadata?.strategy?.packaging?.thumbnails?.find(
-        item => item.id === script.metadata.strategy.packaging.selected?.thumbnailId
-      )?.text;
-    if (locked) return locked.toUpperCase();
     const preferredSecondary = script?.metadata?.strategy?.preferredThumbnailSecondaryText ?? script?.preferredThumbnailSecondaryText;
     if (typeof preferredSecondary === 'string' && preferredSecondary.trim()) {
       return preferredSecondary.trim().toUpperCase().slice(0, 26);
     }
+    // Locked packaging wins (editorial step 3).
+    const locked = script.packaging?.thumbnailText ||
+      script.metadata?.strategy?.thumbnailText ||
+      script.metadata?.strategy?.preferredThumbnailText ||
+      script.metadata?.strategy?.packaging?.thumbnails?.find(
+        item => item.id === script.metadata.strategy.packaging.selected?.thumbnailId
+      )?.text;
+    if (locked) return locked.toUpperCase();
     if (isBunnyTales) {
       const title = String(script?.title || '');
       const hook = String(script?.hook?.text || '');

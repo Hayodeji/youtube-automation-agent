@@ -145,7 +145,7 @@ class ScriptWriterAgent {
 
       // Assemble complete script
       const script = {
-        title: lockedPackaging ? lockedPackaging.title : await this.generateTitle(strategy),
+        title: lockedPackaging ? lockedPackaging.title : (strategy.preferredTitle ? String(strategy.preferredTitle).trim().slice(0, 100) : await this.generateTitle(strategy)),
         packaging: lockedPackaging,
         hook,
         introduction,

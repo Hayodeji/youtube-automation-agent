@@ -308,9 +308,10 @@ class YouTubeAutomationAgent {
         constraints: 2000,
         pillar: 100,
         preferredTitle: 140,
+        thumbnailText: 40,
         preferredThumbnailText: 60,
         preferredThumbnailSecondaryText: 60,
-        researchBrief: 4000
+        researchBrief: 5000
       };
       value.strategyContext = {};
       for (const [key, max] of Object.entries(limits)) {
@@ -320,11 +321,21 @@ class YouTubeAutomationAgent {
         }
         value.strategyContext[key] = body.strategyContext[key].trim();
       }
-      if (body.strategyContext.researchSources !== undefined && body.strategyContext.researchSources !== null) {
-        if (!Array.isArray(body.strategyContext.researchSources)) {
-          return { valid: false, status: 400, error: 'strategyContext.researchSources must be an array' };
+      // Locked editorial packaging and research evidence are structured,
+      // not strings; dropping them here silently unlocked the title.
+      if (body.strategyContext.packaging !== undefined && body.strategyContext.packaging !== null) {
+        const packaging = body.strategyContext.packaging;
+        if (typeof packaging !== 'object' || Array.isArray(packaging) || JSON.stringify(packaging).length > 20000) {
+          return { valid: false, status: 400, error: 'strategyContext.packaging must be an object of 20000 characters or less' };
         }
-        value.strategyContext.researchSources = body.strategyContext.researchSources.slice(0, 20);
+        value.strategyContext.packaging = packaging;
+      }
+      if (body.strategyContext.researchSources !== undefined && body.strategyContext.researchSources !== null) {
+        const sources = body.strategyContext.researchSources;
+        if (!Array.isArray(sources) || sources.length > 20 || sources.some(item => !item || typeof item !== 'object')) {
+          return { valid: false, status: 400, error: 'strategyContext.researchSources must be an array of up to 20 source objects' };
+        }
+        value.strategyContext.researchSources = sources;
       }
     }
 
@@ -439,8 +450,8 @@ class YouTubeAutomationAgent {
           return res.status(validation.status).json({ success: false, error: validation.error });
         }
 
-        const { topic, style, length } = validation.value;
-        const result = await this.startGenerationJob({ topic, style, length, source: 'manual' });
+        const { topic, style, length, strategyContext } = validation.value;
+        const result = await this.startGenerationJob({ topic, style, length, strategyContext, source: 'manual' });
         res.status(202).json({ success: true, result });
       } catch (error) {
         res.status(error.status || 500).json({ success: false, error: error.message });
@@ -913,6 +924,11 @@ class YouTubeAutomationAgent {
         topic: bundle.strategy.topic || bundle.editorData.title || null,
         style: bundle.strategy.requestedStyle || bundle.strategy.contentType || null,
         length: bundle.strategy.requestedLengthKey || 'medium',
+        strategyContext: {
+          preferredTitle: bundle.strategy.preferredTitle || null,
+          thumbnailText: bundle.strategy.thumbnailText || null,
+          packaging: bundle.strategy.packaging || null
+        },
         source: 'retry'
       });
       return res.status(202).json({ success: true, result: job });
@@ -1560,11 +1576,20 @@ class YouTubeAutomationAgent {
       if (strategyContext.preferredTitle) {
         generated.preferredTitle = String(strategyContext.preferredTitle).trim().slice(0, 100);
       }
-      if (strategyContext.preferredThumbnailText) {
-        generated.preferredThumbnailText = String(strategyContext.preferredThumbnailText).trim().slice(0, 60);
+      const lockedThumbnailText = strategyContext.thumbnailText || strategyContext.preferredThumbnailText;
+      if (lockedThumbnailText) {
+        generated.thumbnailText = String(lockedThumbnailText).trim().slice(0, 40);
+        generated.preferredThumbnailText = String(lockedThumbnailText).trim().slice(0, 60);
       }
       if (strategyContext.preferredThumbnailSecondaryText) {
         generated.preferredThumbnailSecondaryText = String(strategyContext.preferredThumbnailSecondaryText).trim().slice(0, 60);
+      }
+      if (strategyContext.packaging) {
+        generated.packaging = strategyContext.packaging;
+        // A locked packaging title is a preferred title by definition.
+        if (!generated.preferredTitle && strategyContext.packaging.selected?.title) {
+          generated.preferredTitle = String(strategyContext.packaging.selected.title).trim().slice(0, 100);
+        }
       }
       generated.angle = strategyContext.angle || generated.angle;
       generated.planRationale = strategyContext.rationale || null;
